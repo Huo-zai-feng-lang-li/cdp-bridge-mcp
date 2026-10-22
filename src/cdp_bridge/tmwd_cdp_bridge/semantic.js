@@ -1,7 +1,9 @@
 // This function is serialized by chrome.scripting.executeScript into the isolated world.
 // Keep its helpers inside the function so they are available after serialization.
 async function semanticPageOperation(request) {
-  const stateKey = '__cdpBridgeSemanticStateV1';
+  try {
+    const normalize = s => (s || '').replace(/\s+/g, ' ').trim();
+    const stateKey = '__cdpBridgeSemanticStateV1';
   const lifetimeMs = 60000;
   if (!globalThis.__cdp_bridge_console_logs) {
     globalThis.__cdp_bridge_console_logs = [];
@@ -74,10 +76,18 @@ async function semanticPageOperation(request) {
       }
     }
 
-    const classStr = (el.className?.baseVal || el.className || '').toString();
+    let cur = el;
+    let combinedCls = '';
+    for (let i = 0; i < 4 && cur && cur !== document.body; i++) {
+      const cls = (cur.className?.baseVal || cur.className || '').toString();
+      combinedCls += ' ' + cls;
+      const dataInsp = cur.getAttribute('data-insp-path') || '';
+      if (dataInsp) combinedCls += ' ' + dataInsp;
+      cur = cur.parentElement;
+    }
     const innerClassStr = Array.from(el.querySelectorAll('[class]')).map(c => c.className?.baseVal || c.className || '').join(' ');
-    const allCls = `${classStr} ${innerClassStr}`.toLowerCase();
-    if (/fold|collapse|unfold|expand|sidebar-toggle|collapse-btn/i.test(allCls)) return '折叠/展开侧边栏';
+    const allCls = `${combinedCls} ${innerClassStr}`.toLowerCase();
+    if (/fold|collapse|unfold|expand|sidebar-toggle|collapse-btn|aside-collapse/i.test(allCls)) return '折叠/展开侧边栏';
     if (/search/i.test(allCls)) return '搜索';
     if (/close|clear/i.test(allCls)) return '关闭/清除';
     if (/refresh|reload/i.test(allCls)) return '刷新';
@@ -262,6 +272,9 @@ async function semanticPageOperation(request) {
 
     if (request.action === 'click') {
       try { el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' }); } catch (_) {}
+      if (typeof el.focus === 'function') {
+        try { el.focus(); } catch (_) {}
+      }
       
       // 复合组件穿透：若是 el-range-editor/el-select/el-date-editor 内部的 input，同时触发外层容器 wrapper
       const compWrapper = el.closest('.el-range-editor, .el-date-editor, .el-select__wrapper, .el-select');
@@ -369,4 +382,8 @@ async function semanticPageOperation(request) {
   } catch (error) {
     return { status: 'error', error: error.message || String(error), requires_observe: true };
   }
+  } catch (fatalErr) {
+    return { status: 'error', error: `Internal semantic error: ${fatalErr.message || String(fatalErr)}`, stack: fatalErr.stack };
+  }
 }
+

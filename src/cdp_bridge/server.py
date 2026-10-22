@@ -678,6 +678,22 @@ async def browser_console_messages(tab_id: str = "") -> str:
     return await asyncio.to_thread(_run)
 
 
+@mcp.tool()
+async def browser_reload_extension() -> str:
+    """Reload the Chrome extension to apply updated background/semantic scripts immediately.
+    """
+    token = _get_token()
+    def _run():
+        d = get_driver()
+        try:
+            res = _extension_command(d, {"cmd": "reload"}, timeout=5, token=token)
+            return json.dumps(res, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"status": "error", "error": str(e)}, ensure_ascii=False)
+    return await asyncio.to_thread(_run)
+
+
 if __name__ == "__main__":
     mcp.run()
+
 

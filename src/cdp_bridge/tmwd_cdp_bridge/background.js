@@ -78,6 +78,10 @@ async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'semantic') return await handleSemantic(msg, sender);
   if (msg.cmd === 'cdp') return await handleCDP(msg, sender);
   if (msg.cmd === 'batch') return await handleBatch(msg, sender);
+  if (msg.cmd === 'reload') {
+    setTimeout(() => { try { chrome.runtime.reload(); } catch (_) {} }, 100);
+    return { ok: true, data: 'reloading extension' };
+  }
   if (msg.cmd === 'tabs') {
     try {
       if (msg.method === 'switch') {
