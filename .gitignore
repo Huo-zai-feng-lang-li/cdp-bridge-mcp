@@ -3,3 +3,6 @@
 /src/cdp_bridge.egg-info/
 /.idea/
 /build/
+__pycache__/
+*.py[cod]
+*$py.class
