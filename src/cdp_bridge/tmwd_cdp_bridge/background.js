@@ -210,11 +210,22 @@ async function handleBatch(msg, sender) {
         const tabs = (await chrome.tabs.query({})).filter(t => isScriptable(t.url));
         R.push({ ok: true, data: tabs.map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId })) });
       } else if (c.cmd === 'cdp') {
-        const tabId = c.tabId || msg.tabId || sender.tab?.id;
+        const tabId = Number(c.tabId || msg.tabId || sender.tab?.id);
+        if (!tabId) {
+          R.push({ ok: false, error: 'no tabId for cdp command' });
+          continue;
+        }
         if (attached !== tabId) {
-          if (attached) { await chrome.debugger.detach({ tabId: attached }); attached = null; }
+          if (attached) { try { await chrome.debugger.detach({ tabId: attached }); } catch (_) {} attached = null; }
           await chrome.debugger.attach({ tabId }, '1.3');
           attached = tabId;
+        }
+        try {
+          const params = resolve$N(c.params || {});
+          const res = await chrome.debugger.sendCommand({ tabId }, c.method, params);
+          R.push({ ok: true, data: res });
+        } catch (e) {
+          R.push({ ok: false, error: e.message });
         }
       } else if (c.cmd === 'semantic') {
         R.push(await handleSemantic(c, sender));

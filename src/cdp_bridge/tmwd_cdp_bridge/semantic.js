@@ -3,6 +3,27 @@
 async function semanticPageOperation(request) {
   const stateKey = '__cdpBridgeSemanticStateV1';
   const lifetimeMs = 60000;
+  if (!globalThis.__cdp_bridge_console_logs) {
+    globalThis.__cdp_bridge_console_logs = [];
+    globalThis.addEventListener('error', e => {
+      globalThis.__cdp_bridge_console_logs.push({
+        type: 'error',
+        message: e.message || String(e),
+        filename: e.filename,
+        lineno: e.lineno,
+        timestamp: Date.now()
+      });
+      if (globalThis.__cdp_bridge_console_logs.length > 50) globalThis.__cdp_bridge_console_logs.shift();
+    });
+    globalThis.addEventListener('unhandledrejection', e => {
+      globalThis.__cdp_bridge_console_logs.push({
+        type: 'unhandledrejection',
+        reason: String(e.reason?.stack || e.reason || e),
+        timestamp: Date.now()
+      });
+      if (globalThis.__cdp_bridge_console_logs.length > 50) globalThis.__cdp_bridge_console_logs.shift();
+    });
+  }
   const normalize = text => String(text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
   const roleOf = el => {
     const explicit = el.getAttribute('role');
@@ -67,19 +88,33 @@ async function semanticPageOperation(request) {
     roleOf(el), nameOf(el), el.tagName, el.getAttribute('type') || '',
     el.getAttribute('href') || '', el.closest('form')?.getAttribute('action') || ''
   ].join('|');
+  const isInputLike = el => {
+    const tag = el.tagName.toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
+  };
+
   const candidates = () => {
-    const selector = 'button, a, input:not([type="hidden"]), textarea, select, summary, [role="button"], [role="link"], [role="textbox"], [role="menuitem"], [role="tab"], [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [onclick], .el-button, [class*="-btn"], [class*="btn-"], .button, .btn';
+    const selector = 'button, a[href], input:not([type="hidden"]), textarea, select, summary, [role="button"], [role="link"], [role="textbox"], [role="menuitem"], [role="tab"], [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [onclick], .el-button, [class*="-btn"], [class*="btn-"], .button, .btn';
     const found = [];
     const seen = new Set();
     const visit = root => {
       for (const el of root.querySelectorAll(selector)) {
         if (!seen.has(el) && visible(el)) {
+          // 如果子元素并非输入框，且祖先已经是可点击容器，则跳过子元素
+          if (!isInputLike(el)) {
+            const parentInteractive = el.parentElement?.closest('button, a[href], summary, [role="button"], [role="link"], [role="tab"], .el-button');
+            if (parentInteractive) continue;
+          }
           seen.add(el);
           found.push(el);
         }
       }
       for (const el of root.querySelectorAll('div, span, i, svg')) {
         if (seen.has(el) || !visible(el)) continue;
+        // 关键过滤：若子元素位于可交互按钮/链接/Tab内部，绝不独立作为候选控件
+        if (el.closest('button, a, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], .el-button, [class*="-btn"], [class*="btn-"]')) {
+          continue;
+        }
         if (el.children.length === 0 || (el.tagName === 'SPAN' && el.textContent.trim().length < 30)) {
           try {
             const style = getComputedStyle(el);
@@ -93,7 +128,13 @@ async function semanticPageOperation(request) {
       for (const el of root.querySelectorAll('*')) if (el.shadowRoot) visit(el.shadowRoot);
     };
     visit(document);
-    return found;
+
+    // 最终过滤：消除父子双重包含（若父子都在 found 中且父是按钮/链接，去除子）
+    return found.filter(el => {
+      if (isInputLike(el)) return true;
+      const ancestor = el.parentElement?.closest('button, a, summary, [role="button"], [role="link"], [role="tab"]');
+      return !(ancestor && found.includes(ancestor));
+    });
   };
   const textLines = () => [...new Set((document.body?.innerText || '').slice(0, 20000)
     .split(/\n+/).map(normalize).filter(Boolean))];
@@ -157,7 +198,6 @@ async function semanticPageOperation(request) {
 
   const before = summary();
   const targetBefore = describe(el, request.ref);
-  delete globalThis[stateKey]; // References are single use, including after a failed page action.
   try {
     if (request.action === 'click') {
       try { el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' }); } catch (_) {}
@@ -216,10 +256,18 @@ async function semanticPageOperation(request) {
     // A click can navigate immediately; waiting in the page would lose the result.
     if (request.action === 'fill') await new Promise(resolve => setTimeout(resolve, 80));
     const after = summary();
+    const urlChanged = before.url !== after.url;
+    // 如果 URL 改变，说明发生了页面跳转，销毁 state；如果只是在当前页填写或点击，保留有效引用支持流水线操作！
+    if (urlChanged) {
+      delete globalThis[stateKey];
+    } else {
+      // 保持引用有效，更新该元素的 signature 避免由于输入内容改变被自身拦截
+      target.signature = signatureOf(el);
+    }
     return {
       status: 'success', action: request.action, target_before: targetBefore,
       target_after: el.isConnected ? describe(el, request.ref) : null,
-      diff: diff(before, after), requires_observe: true, _before_summary: before
+      diff: diff(before, after), requires_observe: urlChanged, _before_summary: before
     };
   } catch (error) {
     return { status: 'error', error: error.message || String(error), requires_observe: true };

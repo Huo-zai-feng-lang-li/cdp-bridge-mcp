@@ -357,14 +357,22 @@ async def browser_batch(commands: list[dict[str, Any]], tab_id: str = "", timeou
     token = _get_token()
     def _run():
         d = get_driver()
-        _ensure_sessions(d, token=token)
-        if tab_id:
+        sessions = _ensure_sessions(d, token=token)
+        target_tab_id = tab_id
+        if not target_tab_id:
+            active_id = d.get_context(token).default_session_id
+            target_tab_id = str(active_id) if any(str(s.get("id")) == str(active_id) for s in sessions) else (str(sessions[0]["id"]) if sessions else "")
+        elif target_tab_id:
             try:
-                _require_tab(d, tab_id, token=token)
+                _require_tab(d, target_tab_id, token=token)
             except ValueError as e:
                 return json.dumps({"status": "error", "msg": str(e)}, ensure_ascii=False)
-        result = _extension_command(d, {"cmd": "batch", "commands": commands}, tab_id=tab_id, timeout=timeout, token=token)
-        return json.dumps({"status": "success", "results": result}, ensure_ascii=False, default=str)
+        raw = _extension_command(d, {"cmd": "batch", "commands": commands}, tab_id=target_tab_id, timeout=timeout, token=token)
+        if isinstance(raw, dict) and "results" in raw:
+            results_data = raw["results"]
+        else:
+            results_data = raw.get("data", raw) if isinstance(raw, dict) else raw
+        return json.dumps({"status": "success", "results": results_data}, ensure_ascii=False, default=str)
     return await asyncio.to_thread(_run)
 
 
@@ -590,5 +598,81 @@ async def browser_save_image(screenshot_json_str_or_file: str, output_path: str 
     return await asyncio.to_thread(_run)
 
 
+@mcp.tool()
+async def browser_network_requests(filter: str = "", limit: int = 50, tab_id: str = "") -> str:
+    """Get network requests made by the page using W3C Resource Timing API.
+
+    Args:
+        filter: Substring filter to match request URLs (e.g. '/api/', '.json').
+        limit: Max number of requests to return (default 50).
+        tab_id: Optional tab ID. Uses active tab if empty.
+    """
+    token = _get_token()
+    def _run():
+        d = get_driver()
+        sessions = _ensure_sessions(d, token=token)
+        target_tab_id = tab_id
+        if not target_tab_id:
+            active_id = d.get_context(token).default_session_id
+            target_tab_id = str(active_id) if any(str(s.get("id")) == str(active_id) for s in sessions) else (str(sessions[0]["id"]) if sessions else "")
+        js_code = f"""(() => {{
+            const entries = performance.getEntriesByType('resource');
+            const filterStr = {json.dumps(filter.lower())};
+            const results = [];
+            for (let i = entries.length - 1; i >= 0 && results.length < {limit}; i--) {{
+                const e = entries[i];
+                if (filterStr && !e.name.toLowerCase().includes(filterStr)) continue;
+                results.push({{
+                    url: e.name,
+                    type: e.initiatorType,
+                    duration_ms: Math.round(e.duration),
+                    transfer_size: e.transferSize || 0,
+                    start_time: Math.round(e.startTime)
+                }});
+            }}
+            return results.reverse();
+        }})()"""
+        try:
+            res = d.execute_js(js_code, session_id=target_tab_id, token=token)
+            data = res.get('data', [])
+            return json.dumps({"status": "success", "count": len(data), "requests": data}, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"status": "error", "msg": str(e)}, ensure_ascii=False)
+    return await asyncio.to_thread(_run)
+
+
+@mcp.tool()
+async def browser_console_messages(tab_id: str = "") -> str:
+    """Get console messages and uncaught runtime errors from the active tab.
+
+    Args:
+        tab_id: Optional tab ID. Uses active tab if empty.
+    """
+    token = _get_token()
+    def _run():
+        d = get_driver()
+        sessions = _ensure_sessions(d, token=token)
+        target_tab_id = tab_id
+        if not target_tab_id:
+            active_id = d.get_context(token).default_session_id
+            target_tab_id = str(active_id) if any(str(s.get("id")) == str(active_id) for s in sessions) else (str(sessions[0]["id"]) if sessions else "")
+        js_code = """(() => {
+            const logs = window.__cdp_bridge_console_logs || [];
+            return {
+                title: document.title,
+                url: location.href,
+                cached_errors: logs.slice(-50),
+                total_errors: logs.length
+            };
+        })()"""
+        try:
+            res = d.execute_js(js_code, session_id=target_tab_id, token=token)
+            return json.dumps({"status": "success", "data": res.get('data', {})}, ensure_ascii=False)
+        except Exception as e:
+            return json.dumps({"status": "error", "msg": str(e)}, ensure_ascii=False)
+    return await asyncio.to_thread(_run)
+
+
 if __name__ == "__main__":
     mcp.run()
+
