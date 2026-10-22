@@ -110,25 +110,30 @@ async def browser_observe(tab_id: str = "", limit: int = 80) -> str:
 
 
 @mcp.tool()
-async def browser_act(tab_id: str, page_revision: str, ref: str, action: str, value: str = "", wait_ms: int = 300) -> str:
-    """Click, fill, press a key, or scroll on a control returned by browser_observe.
+async def browser_act(page_revision: str, ref: str, action: str, tab_id: str = "", value: str = "", wait_ms: int = 300) -> str:
+    """Click, fill, hover, press a key, or scroll on a control returned by browser_observe.
 
     Args:
-        tab_id: Tab ID returned by browser_observe.
         page_revision: Revision returned by browser_observe.
         ref: Control reference returned by browser_observe.
-        action: One of "click", "fill", "press", or "scroll".
+        action: One of "click", "fill", "hover", "press", or "scroll".
+        tab_id: Optional tab ID. Uses active tab if empty.
         value: Text for "fill", key name (e.g. "Enter", "Escape") for "press", or direction/pixels ("top", "bottom", "300") for "scroll".
         wait_ms: Milliseconds to wait after action for DOM updates (default 300ms, up to 5000ms).
 
-    References are single-use and expire after 60 seconds. A stale result means
-    the page or target changed; call browser_observe again.
+    References remain valid within 60 seconds on the same page, supporting fluent multi-step form pipelines.
+    A stale result means the page navigated or the target disappeared; call browser_observe again.
     """
     token = _get_token()
     def _run():
         d = get_driver()
         try:
-            session_id, _ = _require_tab(d, tab_id, token=token)
+            target_tab_id = tab_id
+            if not target_tab_id:
+                sessions = _ensure_sessions(d, token=token)
+                active_id = d.get_context(token).default_session_id
+                target_tab_id = str(active_id) if any(str(s.get("id")) == str(active_id) for s in sessions) else (str(sessions[0]["id"]) if sessions else "")
+            session_id, _ = _require_tab(d, target_tab_id, token=token)
             result = _extension_command(
                 d,
                 {"cmd": "semantic", "method": "act", "page_revision": page_revision,

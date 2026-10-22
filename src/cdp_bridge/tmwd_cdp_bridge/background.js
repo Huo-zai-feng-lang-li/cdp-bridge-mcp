@@ -85,7 +85,30 @@ async function handleExtMessage(msg, sender) {
         await chrome.windows.update(tab.windowId, { focused: true });
         return { ok: true };
       } else if (msg.method === 'navigate') {
-        const tab = await chrome.tabs.update(msg.tabId, { url: msg.url });
+        const tabId = Number(msg.tabId);
+        let oldUrl = '';
+        try {
+          const oldTab = await chrome.tabs.get(tabId);
+          oldUrl = oldTab.url || '';
+        } catch (_) {}
+        const tab = await chrome.tabs.update(tabId, { url: msg.url });
+        // 如果是单页应用同域名/路径下的 Hash 跳转，直接注入强制驱动 Vue Router / React Router 重新渲染
+        if (msg.url.includes('#') && oldUrl && oldUrl.split('#')[0] === msg.url.split('#')[0]) {
+          try {
+            const targetHash = '#' + msg.url.split('#').slice(1).join('#');
+            await chrome.scripting.executeScript({
+              target: { tabId },
+              func: (hash) => {
+                if (location.hash !== hash) {
+                  location.hash = hash;
+                }
+                window.dispatchEvent(new HashChangeEvent('hashchange'));
+                window.dispatchEvent(new PopStateEvent('popstate'));
+              },
+              args: [targetHash]
+            });
+          } catch (_) {}
+        }
         return { ok: true, data: { id: tab.id, url: tab.url } };
       } else if (msg.method === 'create') {
         const tab = await chrome.tabs.create({ url: msg.url || 'about:blank', active: msg.active !== false });
