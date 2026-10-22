@@ -637,7 +637,7 @@ def start_temp_monitor(driver):
     try: driver.execute_js(temp_monitor_js)
     except: pass
 
-def get_temp_texts(driver):  
+def get_temp_texts(driver, session_id=None, token=None, **kwargs):  
     js = """function stopStrMonitor() {  
         if (!window._tm) return [];  
         clearInterval(window._tm.id);  
@@ -654,14 +654,14 @@ def get_temp_texts(driver):
         }  
         stopStrMonitor();  
     """  
-    try: return list(set(driver.execute_js(js).get('data', [])))
+    try: return list(set(driver.execute_js(js, session_id=session_id, token=token).get('data', [])))
     except Exception as e: 
         print(e)
         return []
     
 import time, re, os
-def get_main_block(driver, extra_js="", text_only=False): 
-    page = driver.execute_js(f"{extra_js}\n{js_optHTML}\nreturn optHTML({str(text_only).lower()});").get('data', '')
+def get_main_block(driver, extra_js="", text_only=False, session_id=None, token=None, **kwargs): 
+    page = driver.execute_js(f"{extra_js}\n{js_optHTML}\nreturn optHTML({str(text_only).lower()});", session_id=session_id, token=token).get('data', '')
     if text_only:
         page = re.sub(r' {2,}', ' ', page)           # 连续空格→单空格
         page = re.sub(r'^ +', '', page, flags=re.M)   # 去行首空格
@@ -702,9 +702,9 @@ def find_changed_elements(before_html, after_html):
         result["top_change"] = h if len(h) <= 2000 else h[:2000] + '...[TRUNCATED]'
     return result
 
-def get_html(driver, cutlist=False, maxchars=35000, instruction="", extra_js="", text_only=False):
-    if cutlist: rr = driver.execute_js(js_findMainList + "return findMainList(document.body);").get('data', [])
-    page = get_main_block(driver, extra_js=extra_js, text_only=text_only)
+def get_html(driver, cutlist=False, maxchars=35000, instruction="", extra_js="", text_only=False, session_id=None, token=None, **kwargs):
+    if cutlist: rr = driver.execute_js(js_findMainList + "return findMainList(document.body);", session_id=session_id, token=token).get('data', [])
+    page = get_main_block(driver, extra_js=extra_js, text_only=text_only, session_id=session_id, token=token)
     if text_only: return page
     soup = optimize_html_for_tokens(page)
     for div in soup.select('div[data-tag="iframe"]'):
@@ -817,16 +817,17 @@ def smart_truncate(soup, budget, _depth=0):
         else: cut(c, new_keep)
     return soup
 
-def execute_js_rich(script, driver, no_monitor=False):
+def execute_js_rich(script, driver, no_monitor=False, session_id=None, token=None, **kwargs):
     last_html = None
     if not no_monitor:
-        try: last_html = get_html(driver, cutlist=False, extra_js=temp_monitor_js, maxchars=9999999)
+        try: last_html = get_html(driver, cutlist=False, extra_js=temp_monitor_js, maxchars=9999999, session_id=session_id, token=token)
         except: pass
     result = None;  error_msg = None;  reloaded = False; newTabs = []
-    before_sids = set(driver.get_session_dict().keys()); response = {}
+    before_sids = set(driver.get_session_dict(token=token).keys()) if hasattr(driver, 'get_session_dict') else set()
+    response = {}
     try:
         print(f"Executing: {script[:250]} ...")
-        response = driver.execute_js(script)
+        response = driver.execute_js(script, session_id=session_id, token=token)
         result = response['data'] if 'data' in response else response.get('result')
         if response.get('closed', 0) == 1: reloaded = True
         time.sleep(1) 
@@ -835,15 +836,16 @@ def execute_js_rich(script, driver, no_monitor=False):
         if isinstance(error, dict): error.pop('stack', None)
         error_msg = str(error)
         print(f"Error: {error_msg}")
+    target_tab_id = session_id if session_id is not None else getattr(driver, 'default_session_id', '')
     rr = {
         "status": "failed" if error_msg else "success",
         "js_return": result,
-        "tab_id": driver.default_session_id
+        "tab_id": target_tab_id
     }  
     if reloaded: rr['reloaded'] = reloaded
     if response.get('newTabs'): rr['newTabs'] = response['newTabs']
     else:
-        after = driver.get_session_dict()
+        after = driver.get_session_dict(token=token) if hasattr(driver, 'get_session_dict') else {}
         new_sids = {k: v for k, v in after.items() if k not in before_sids}
         if new_sids:
             newTabs = [{'id': k, 'url': v} for k, v in new_sids.items()]
@@ -852,11 +854,11 @@ def execute_js_rich(script, driver, no_monitor=False):
     if error_msg: rr['error'] = error_msg
     if no_monitor: return rr
     if not reloaded:
-        try: rr['transients'] = get_temp_texts(driver)
+        try: rr['transients'] = get_temp_texts(driver, session_id=session_id, token=token)
         except: rr['transients'] = []
     if not reloaded and len(newTabs) == 0:
         try:
-            current_html = get_html(driver, cutlist=False, maxchars=9999999)
+            current_html = get_html(driver, cutlist=False, maxchars=9999999, session_id=session_id, token=token)
             if last_html is None: raise Exception("no baseline")
             diff_data = find_changed_elements(last_html, current_html)
             change_count = diff_data.get('changed', 0)
