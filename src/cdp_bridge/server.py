@@ -38,6 +38,22 @@ def _ensure_sessions(d: TMWebDriver, token: str | None = None) -> list[dict[str,
     return sessions
 
 
+def _wait_sessions(d: TMWebDriver, token: str | None = None, wait: float = 6.0) -> list[dict[str, Any]]:
+    """Poll for the extension handshake instead of returning an empty list.
+
+    The WebSocket listener starts lazily on the first tool call, and the
+    extension only registers tabs when it next reconnects (about every 5s) and
+    sends `ext_ready`. A call made in that window used to see zero sessions and
+    report "no tabs" even though the bridge was healthy.
+    """
+    deadline = time.time() + wait
+    while True:
+        sessions = d.get_all_sessions(token=token)
+        if sessions or time.time() >= deadline:
+            return sessions
+        time.sleep(0.25)
+
+
 def _normalize_tab_id(tab_id: str | int | None) -> int | None:
     if tab_id is None or tab_id == "":
         return None
@@ -209,11 +225,20 @@ async def browser_get_tabs() -> str:
     def _run():
         d = get_driver()
         ctx = d.get_context(token)
-        sessions = d.get_all_sessions(token=token)
+        sessions = _wait_sessions(d, token=token)
         for s in sessions:
             s.pop('connected_at', None)
             s.pop('type', None)
-        return json.dumps({"tabs": sessions, "active_tab": ctx.default_session_id}, ensure_ascii=False)
+        return json.dumps({
+            "tabs": sessions,
+            "active_tab": ctx.default_session_id,
+            "hint": None if sessions else (
+                "Bridge is listening on 127.0.0.1:18765 but no extension has registered an "
+                "http(s) tab yet. The browser extension retries every ~5s; wait a moment and "
+                "call again. If it never connects, check that the extension is loaded in the "
+                "browser you are actually using and that no other cdp_bridge instance owns 18765."
+            ),
+        }, ensure_ascii=False)
     return await asyncio.to_thread(_run)
 
 

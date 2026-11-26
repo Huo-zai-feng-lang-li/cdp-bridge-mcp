@@ -14,6 +14,16 @@ def _tlog(token, *args, **kwargs):
     else:
         print(*args, file=sys.stderr, flush=True, **kwargs)
 
+
+def _is_listening(host: str, port: int, timeout: float = 0.5) -> bool:
+    """True when something already accepts connections on host:port."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(timeout)
+        return probe.connect_ex((host, port)) == 0
+    finally:
+        probe.close()
+
 class Session:
     def __init__(self, session_id, info, client=None):
         self.id = session_id
@@ -116,12 +126,23 @@ class TMWebDriver:
             self._default_ctx = UserContext("__default__")
 
         # Legacy attributes for backward compat (delegate to default context in single-user mode)
-        self.is_remote = socket.socket().connect_ex((host, port+1)) == 0
+        self.is_remote = _is_listening(host, port + 1)
         if not self.is_remote:
+            # `simple_websocket_server` sets SO_REUSEADDR, and Windows lets a second
+            # process bind a port that is already listened on. Fail loudly instead of
+            # silently binding a socket the extension will never reach.
+            if _is_listening(host, port):
+                raise RuntimeError(
+                    f"Another cdp_bridge instance already owns {host}:{port}, so the browser "
+                    "extension is attached to that process. Stop the other MCP client (or kill "
+                    "its python process) and retry."
+                )
             self.start_ws_server()
             self.start_http_server()
         else:
             self.remote = f'http://{self.host}:{self.port+1}/link'
+            log(f"Remote mode: another cdp_bridge master answers on {self.host}:{self.port+1}; "
+                f"this instance proxies it and will not listen on {self.host}:{self.port}")
 
     def get_context(self, token: Optional[str] = None) -> UserContext:
         if not self.multi_user:
@@ -269,7 +290,7 @@ class TMWebDriver:
                 except Exception as e:
                     _tlog(getattr(self, '_token', None), f"Error handling message: {e}")
                     if hasattr(self, 'data'): _tlog(getattr(self, '_token', None), self.data)
-            def connected(self): (f"New connection from {self.address}")
+            def connected(self): _tlog(None, f"New connection from {self.address}")
             def handle_close(self):
                 _tlog(getattr(self, '_token', None), f"WS Connection closed: {self.address}")
                 driver._unregister_client(self)

@@ -177,6 +177,19 @@ openclaw mcp set cdp-bridge '{"command":"uvx","args":["cdp-bridge@latest"]}'
 - 浏览器扩展内置自动重连机制：首次连接失败后会持续探测 WebSocket 服务（每 ~5 秒），当 MCP 服务启动后会自动恢复连接。如果看到 ERR_CONNECTION_REFUSED，等待数秒即可自动恢复。
 - 页面自动化会运行在你的真实浏览器会话中，请只连接你信任的 MCP 客户端。
 
+### 故障排查
+
+- **工具返回空标签页列表（`"tabs": []`）**：MCP 服务的 WebSocket 监听在首次工具调用时才创建，而浏览器扩展每 ~5 秒探测重连一次，调用恰好落在两者之间时列表会是空的。当前版本 `browser_get_tabs` 会短暂轮询等待扩展握手（最多 6 秒），仍为空时返回 `hint` 字段说明原因；等几秒重试通常即恢复正常。
+- **多个 MCP 客户端同时启用 cdp-bridge**：只有第一个进程能真正监听 18765；由于底层 socket 设置了 `SO_REUSEADDR`（Windows 上允许双绑），后来的实例此前会静默双绑或静默退化为"remote 代理"模式，典型症状是某一边永远拿不到标签页、另一边正常。当前版本在端口已被占用时显式报错（`Another cdp_bridge instance already owns 127.0.0.1:18765...`），进入 remote 代理模式时也会打印 `Remote mode` 日志。建议同一时间只开一个客户端使用 cdp-bridge。排查命令（PowerShell）：
+
+  ```powershell
+  netstat -ano | Select-String ':1876[56]'
+  Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+    Select-Object ProcessId,ParentProcessId,CommandLine | Format-Table -Wrap
+  ```
+
+- **扩展日志出现 `ERR_CONNECTION_REFUSED`**：正常现象，见上方注意事项；等待数秒扩展会自动重连。
+
 ## 致谢
 
 本项目的浏览器插件和部分代码参考并来源于 [GenericAgent](https://github.com/lsdefine/GenericAgent)。感谢原项目作者的开源工作。
