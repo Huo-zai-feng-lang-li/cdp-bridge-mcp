@@ -1,5 +1,6 @@
+import sys
 try: from bs4 import BeautifulSoup
-except ImportError: print("[Error] BeautifulSoup4 未安装，请叫Agent安装BeautifulSoup4，再使用web相关工具。")
+except ImportError: print("[Error] BeautifulSoup4 未安装，请叫Agent安装BeautifulSoup4，再使用web相关工具。", file=sys.stderr)
 
 js_optHTML = r'''function optHTML(text_only=false) {
 function createEnhancedDOMCopy() {  
@@ -619,49 +620,75 @@ def optimize_html_for_tokens(html):
     return soup
 
 
-temp_monitor_js = """function startStrMonitor(interval) {  
-        if (window._tm && window._tm.id) clearInterval(window._tm.id);  
-        window._tm = {extract: () => {  
-            const texts = new Set(), walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);  
-            let node, t, s; while (node = walker.nextNode())   
-                ((t = node.textContent.trim()) && t.length > 10 && !(s = t.substring(0, 20)).includes('_')) && texts.add(s);  
-            return texts;  
-        }}; 
-        window._tm.init = window._tm.extract();  
-        window._tm.all = new Set();  
-        window._tm.id = setInterval(() => window._tm.extract().forEach(t => window._tm.all.add(t)), interval);  
+temp_monitor_js = """function startStrMonitor(interval, monitorKey) {
+        if (window[monitorKey] && window[monitorKey].id) clearInterval(window[monitorKey].id);
+        window[monitorKey] = {extract: () => {
+            const texts = new Set(), walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            let node, t, s; while (node = walker.nextNode())
+                ((t = node.textContent.trim()) && t.length > 10 && !(s = t.substring(0, 20)).includes('_')) && texts.add(s);
+            return texts;
+        }};
+        window[monitorKey].init = window[monitorKey].extract();
+        window[monitorKey].all = new Set();
+        window[monitorKey].id = setInterval(() => window[monitorKey].extract().forEach(t => window[monitorKey].all.add(t)), interval);
+        window[monitorKey].ttl = setTimeout(() => {
+            if (window[monitorKey]) {
+                clearInterval(window[monitorKey].id);
+                delete window[monitorKey];
+            }
+        }, 60000);
     }  
-    startStrMonitor(450);  
+    startStrMonitor(450, __MONITOR_KEY__);
 """  
 def start_temp_monitor(driver):  
-    try: driver.execute_js(temp_monitor_js)
+    try: driver.execute_js(_monitor_script("_tm"))
     except: pass
 
-def get_temp_texts(driver, session_id=None, token=None, **kwargs):  
-    js = """function stopStrMonitor() {  
-        if (!window._tm) return [];  
-        clearInterval(window._tm.id);  
-        const final = window._tm.extract();  
-        const newlySeen = [...window._tm.all].filter(t => !window._tm.init.has(t));
+def _monitor_script(monitor_key):
+    return temp_monitor_js.replace("__MONITOR_KEY__", json.dumps(monitor_key))
+
+def get_temp_texts(driver, session_id=None, token=None, monitor_key="_tm", **kwargs):
+    js = """function stopStrMonitor(monitorKey) {
+        const monitor = window[monitorKey];
+        if (!monitor) return [];
+        clearInterval(monitor.id);
+        const final = monitor.extract();
+        const newlySeen = [...monitor.all].filter(t => !monitor.init.has(t));
         let result;
         if (newlySeen.length < 8) {
             result = newlySeen;
         } else {
             result = newlySeen.filter(t => !final.has(t));
         }
-        delete window._tm;  
-        return result;  
-        }  
-        stopStrMonitor();  
-    """  
+        if (monitor.ttl) clearTimeout(monitor.ttl);
+        delete window[monitorKey];
+        return result;
+        }
+        stopStrMonitor(__MONITOR_KEY__);
+    """.replace("__MONITOR_KEY__", json.dumps(monitor_key))
     try: return list(set(driver.execute_js(js, session_id=session_id, token=token).get('data', [])))
     except Exception as e: 
-        print(e)
+        print(f"[simphtml] transient monitor failed: {type(e).__name__}", file=sys.stderr)
         return []
     
-import time, re, os
+import time, re, os, json, uuid
 def get_main_block(driver, extra_js="", text_only=False, session_id=None, token=None, **kwargs): 
-    page = driver.execute_js(f"{extra_js}\n{js_optHTML}\nreturn optHTML({str(text_only).lower()});", session_id=session_id, token=token).get('data', '')
+    resp = driver.execute_js(f"{extra_js}\n{js_optHTML}\nreturn optHTML({str(text_only).lower()});", session_id=session_id, token=token)
+    if not isinstance(resp, dict):
+        raise RuntimeError('page serialization returned an invalid response')
+    if resp.get('timed_out'):
+        raise TimeoutError(str(resp.get('result') or 'page serialization timed out'))
+    if resp.get('closed'):
+        raise RuntimeError('page closed before serialization completed')
+    if resp.get('error') is not None:
+        raise RuntimeError('page serialization returned an error')
+    if 'data' not in resp:
+        raise RuntimeError('page serialization response missing data')
+    page = resp.get('data', '')
+    if page is None:
+        page = ''
+    elif not isinstance(page, str):
+        page = str(page)
     if text_only:
         page = re.sub(r' {2,}', ' ', page)           # 连续空格→单空格
         page = re.sub(r'^ +', '', page, flags=re.M)   # 去行首空格
@@ -685,6 +712,9 @@ def find_changed_elements(before_html, after_html):
         return result
     before_sigs, after_sigs = build_sigs(before_soup), build_sigs(after_soup)
     changed = []
+    deleted = 0
+    for sig, els in before_sigs.items():
+        deleted += max(len(els) - len(after_sigs.get(sig, [])), 0)
     for sig, els in after_sigs.items():
         if sig not in before_sigs: changed.extend(els)
         elif len(els) > len(before_sigs[sig]): changed.extend(els[:len(els) - len(before_sigs[sig])])
@@ -696,32 +726,51 @@ def find_changed_elements(before_html, after_html):
     cids = set(id(el) for el in changed)
     boundaries = [el for el in changed if el.parent is None or id(el.parent) not in cids]
     top = max(boundaries, key=lambda el: len(str(el))) if boundaries else None
-    result = {"changed": len(changed)}
+    if top is None and deleted and after_soup.find(True):
+        top = after_soup.find(True)
+    result = {"changed": max(len(changed), deleted)}
     if top:
         h = str(top)
         result["top_change"] = h if len(h) <= 2000 else h[:2000] + '...[TRUNCATED]'
     return result
 
 def get_html(driver, cutlist=False, maxchars=35000, instruction="", extra_js="", text_only=False, session_id=None, token=None, **kwargs):
-    if cutlist: rr = driver.execute_js(js_findMainList + "return findMainList(document.body);", session_id=session_id, token=token).get('data', [])
+    if cutlist:
+        list_resp = driver.execute_js(js_findMainList + "return findMainList(document.body);", session_id=session_id, token=token)
+        if not isinstance(list_resp, dict):
+            raise RuntimeError('list detection returned an invalid response')
+        if list_resp.get('timed_out'):
+            raise TimeoutError(str(list_resp.get('result') or 'list detection timed out'))
+        if list_resp.get('closed'):
+            raise RuntimeError('page closed before list detection completed')
+        if list_resp.get('error') is not None:
+            raise RuntimeError('list detection returned an error')
+        if 'data' not in list_resp:
+            raise RuntimeError('list detection response missing data')
+        rr = list_resp.get('data', [])
+        if rr is None:
+            rr = []
     page = get_main_block(driver, extra_js=extra_js, text_only=text_only, session_id=session_id, token=token)
-    if text_only: return page
+    if text_only:
+        if len(page) <= maxchars: return page
+        marker = f" [TRUNCATED {len(page) - maxchars} chars]"
+        return page[:max(0, maxchars - len(marker))] + marker[:maxchars]
     soup = optimize_html_for_tokens(page)
     for div in soup.select('div[data-tag="iframe"]'):
         div.name = 'iframe'; del div['data-tag']
     html = str(soup)
     if not cutlist: return html
     lists = rr if isinstance(rr, list) else ([rr] if isinstance(rr, dict) and rr.get('selector') else [])
-    if lists: print(f"[cutlist] Found {len(lists)} list(s): {[e.get('selector','?') if isinstance(e,dict) else '?' for e in lists]}")
+    if lists: print(f"[cutlist] Found {len(lists)} list(s)", file=sys.stderr)
     for entry in lists:
         sel = entry.get('selector') if isinstance(entry, dict) else None
         if not sel: continue
         try: items = soup.select(sel)
-        except Exception: print(f'[cutlist] skip invalid selector: {sel}'); continue
+        except Exception: print('[cutlist] skipped invalid selector', file=sys.stderr); continue
         if len(items) < 5: continue
         total_len = sum(len(str(it)) for it in items)
         avg_len = total_len / len(items)
-        print(f"[cutlist]   '{sel}': {len(items)} items, avg {avg_len:.0f} chars, total {total_len}, if keep 3, save ~{total_len - 3 * avg_len:.0f} chars")
+        print(f"[cutlist] {len(items)} items, avg {avg_len:.0f} chars, total {total_len}", file=sys.stderr)
         if avg_len < 200 or (avg_len < 700 and total_len < 2500): continue
         hit = [it for it in items if instruction and instruction.strip() and instruction in it.get_text(" ",strip=True)]
         keep = hit[:6] if hit else items[:3]
@@ -737,7 +786,8 @@ def get_html(driver, cutlist=False, maxchars=35000, instruction="", extra_js="",
         if keep: keep[-1].insert_after(hint_tag)
         for it in removed: it.decompose()
     ss = str(optimize_html_for_tokens(soup)) if lists else html
-    print(f"[get_html] Result: {len(html)} -> {len(ss)} chars after cutlist ({100-len(ss)*100//len(html)}% saved)")
+    saved = 0 if not html else 100 - len(ss) * 100 // len(html)
+    print(f"[get_html] Result: {len(html)} -> {len(ss)} chars after cutlist ({saved}% saved)", file=sys.stderr)
     if len(ss) > maxchars: ss = str(smart_truncate(soup, maxchars))
     return ss
 
@@ -770,14 +820,16 @@ def smart_truncate(soup, budget, _depth=0):
     total = len(str(soup))
     if total <= budget: return soup
     kids = [(c, len(str(c))) for c in soup.children if c.name and not (c.string and '[FAKE ELEMENT]' in c.string)]
-    if not kids: return soup
+    if not kids:
+        if total > budget: cut(soup, budget)
+        return soup
     selflen = total - sum(l for _, l in kids)
     remaining_budget = max(budget - selflen, 0)
     tag = getattr(soup, 'name', '?')
-    print(f'{indent}[smart_truncate] <{tag}> total={total} budget={budget} selflen={selflen} kids={len(kids)}')
+    print(f'{indent}[smart_truncate] <{tag}> total={total} budget={budget} selflen={selflen} kids={len(kids)}', file=sys.stderr)
     # === 1 kid: 穿透 ===
     if len(kids) == 1:
-        print(f'{indent}  -> single child, recurse into <{kids[0][0].name}>')
+        print(f'{indent}  -> single child, recurse into <{kids[0][0].name}>', file=sys.stderr)
         smart_truncate(kids[0][0], remaining_budget, _depth)
         return soup
     over = sum(l for _, l in kids) - remaining_budget
@@ -790,10 +842,19 @@ def smart_truncate(soup, budget, _depth=0):
         # === top 3 扛不住，从尾部删子元素 ===
         removed = 0
         removed_count = 0
-        while kids and removed < over:
+        while len(kids) > 1 and removed < over:
             c, l = kids.pop(); c.decompose()
             removed += l; removed_count += 1
-        print(f'{indent}  -> tail-cut: removed {removed_count} children ({removed//1000}k chars) from end')
+        if kids and removed < over:
+            c, l = kids[0]
+            keep = max(l - (over - removed), 0)
+            if keep:
+                if keep > CUT_THRESHOLD: smart_truncate(c, keep, _depth + 1)
+                else: cut(c, keep)
+            else:
+                c.decompose()
+            removed += l - keep
+        print(f'{indent}  -> tail-cut: removed {removed_count} children ({removed//1000}k chars) from end', file=sys.stderr)
         return soup
     # === top 2-3 按比例分担 ===
     # 过滤掉太小的 kid（不到最大的 10%），让大的全扛
@@ -808,7 +869,7 @@ def smart_truncate(soup, budget, _depth=0):
         c, l = kids[i]
         share = int(over * l / top_total)
         new_keep = l - share
-        print(f'{indent}  -> <{c.name}> {l} -> {new_keep} (share={share})')
+        print(f'{indent}  -> <{c.name}> {l} -> {new_keep} (share={share})', file=sys.stderr)
         actions.append((c, l, new_keep))
     # 再统一执行
     for c, l, new_keep in actions:
@@ -819,42 +880,59 @@ def smart_truncate(soup, budget, _depth=0):
 
 def execute_js_rich(script, driver, no_monitor=False, session_id=None, token=None, **kwargs):
     last_html = None
+    monitor_key = None if no_monitor else f"_tm_{uuid.uuid4().hex}"
+    cancel_event = kwargs.get('cancel_event')
+    target_tab_id = session_id if session_id is not None else getattr(driver, 'default_session_id', '')
+    def is_cancelled():
+        try: return cancel_event is not None and cancel_event.is_set()
+        except Exception: return False
     if not no_monitor:
-        try: last_html = get_html(driver, cutlist=False, extra_js=temp_monitor_js, maxchars=9999999, session_id=session_id, token=token)
+        try: last_html = get_html(driver, cutlist=False, extra_js=_monitor_script(monitor_key), maxchars=9999999, session_id=session_id, token=token)
         except: pass
+    if is_cancelled():
+        if monitor_key:
+            try: get_temp_texts(driver, session_id=session_id, token=token, monitor_key=monitor_key)
+            except: pass
+        return {"status": "failed", "js_return": None, "tab_id": target_tab_id, "error": "execution cancelled"}
     result = None;  error_msg = None;  reloaded = False; newTabs = []
-    before_sids = set(driver.get_session_dict(token=token).keys()) if hasattr(driver, 'get_session_dict') else set()
     response = {}
     try:
-        print(f"Executing: {script[:250]} ...")
+        print(f"Executing JavaScript ({len(script)} chars)", file=sys.stderr)
         response = driver.execute_js(script, session_id=session_id, token=token)
+        if not isinstance(response, dict):
+            raise RuntimeError('JavaScript execution returned an invalid response')
+        if response.get('timed_out'):
+            raise TimeoutError(str(response.get('result') or 'script timed out'))
+        if response.get('closed', 0) == 1:
+            reloaded = True
+            if 'data' not in response:
+                raise RuntimeError('page reloaded before a result was received')
+        if response.get('error') is not None:
+            raise RuntimeError('JavaScript execution returned an error')
+        if 'data' not in response:
+            raise RuntimeError('JavaScript execution response missing data')
         result = response['data'] if 'data' in response else response.get('result')
-        if response.get('closed', 0) == 1: reloaded = True
-        time.sleep(1) 
+        if not no_monitor: time.sleep(1)
     except Exception as e:
         error = e.args[0] if e.args else str(e)
         if isinstance(error, dict): error.pop('stack', None)
-        error_msg = str(error)
-        print(f"Error: {error_msg}")
-    target_tab_id = session_id if session_id is not None else getattr(driver, 'default_session_id', '')
+        error_msg = str(error) or type(e).__name__
+        print(f"Error: JavaScript execution failed ({type(e).__name__})", file=sys.stderr)
+        if not isinstance(response, dict): response = {}
     rr = {
         "status": "failed" if error_msg else "success",
         "js_return": result,
         "tab_id": target_tab_id
     }  
     if reloaded: rr['reloaded'] = reloaded
-    if response.get('newTabs'): rr['newTabs'] = response['newTabs']
-    else:
-        after = driver.get_session_dict(token=token) if hasattr(driver, 'get_session_dict') else {}
-        new_sids = {k: v for k, v in after.items() if k not in before_sids}
-        if new_sids:
-            newTabs = [{'id': k, 'url': v} for k, v in new_sids.items()]
+    if isinstance(response.get('newTabs'), list):
+        newTabs = response['newTabs']
+        if newTabs:
             rr['newTabs'] = newTabs
-            rr['suggestion'] = "页面已刷新，以上新标签页在执行期间连接。"
     if error_msg: rr['error'] = error_msg
     if no_monitor: return rr
     if not reloaded:
-        try: rr['transients'] = get_temp_texts(driver, session_id=session_id, token=token)
+        try: rr['transients'] = get_temp_texts(driver, session_id=session_id, token=token, monitor_key=monitor_key)
         except: rr['transients'] = []
     if not reloaded and len(newTabs) == 0:
         try:

@@ -1,11 +1,30 @@
-// Disable alert/confirm/prompt to prevent page JS from blocking extension
+// Keep dialogs nonblocking without granting consent or exposing page text.
 (function() {
-  const _log = console.log.bind(console);
-  const TYPE_LABELS = {
-    alert: 'Alert',
-    confirm: 'Confirm',
-    prompt: 'Prompt'
-  };
+  // browser_console_messages reads MAIN, not the isolated semantic script's cache.
+  if (!window.__cdp_bridge_console_logs) {
+    const logs = window.__cdp_bridge_console_logs = [];
+    const summary = value => typeof value === 'string' ? value.slice(0, 512).split(/[\r\n]/, 1)[0] : '';
+    function record(entry) {
+      if (logs.length >= 50) logs.shift();
+      logs.push({ ...entry, timestamp: Date.now() });
+    }
+    window.addEventListener('error', event => {
+      record({
+        type: 'error',
+        message: summary(event.message) || 'Script error',
+        filename: summary(event.filename).split(/[?#]/, 1)[0],
+        lineno: Number.isInteger(event.lineno) ? event.lineno : 0
+      });
+    });
+    window.addEventListener('unhandledrejection', event => {
+      let reason = summary(event.reason);
+      // Rejections can be arbitrary objects, including ones with throwing getters.
+      if (!reason && event.reason) {
+        try { reason = summary(event.reason.message); } catch {}
+      }
+      record({ type: 'unhandledrejection', reason: reason || 'Unhandled rejection' });
+    });
+  }
 
   function ensureStyle() {
     if (document.getElementById('tmwd-dialog-style')) return;
@@ -31,28 +50,26 @@
     return stack;
   }
 
-  function toast(type, msg) {
-    _log('[TMWD] ' + type + ' suppressed:', msg);
+  function toast(label) {
     try {
       ensureStyle();
       const stack = ensureStack();
       const d = document.createElement('div');
       d.className = 'tmwd-dialog-toast';
-      const text = String(msg ?? '');
       d.innerHTML =
         '<div class="tmwd-dialog-icon">!</div>' +
         '<div>' +
-          '<div class="tmwd-dialog-title">CDP Bridge : Blocked ' + (TYPE_LABELS[type] || type) + '</div>' +
+          '<div class="tmwd-dialog-title">CDP Bridge</div>' +
           '<p class="tmwd-dialog-message"></p>' +
         '</div>';
-      d.querySelector('.tmwd-dialog-message').textContent = text || '(empty message)';
+      d.querySelector('.tmwd-dialog-message').textContent = label;
       stack.prepend(d);
       requestAnimationFrame(() => d.classList.add('is-visible'));
       setTimeout(() => { d.classList.remove('is-visible'); }, 3200);
       setTimeout(() => { d.remove(); if (!stack.children.length) stack.remove(); }, 3450);
     } catch(e) {}
   }
-  window.alert = function(msg) { toast('alert', msg); };
-  window.confirm = function(msg) { toast('confirm', msg); return true; };
-  window.prompt = function(msg, def) { toast('prompt', msg); return def || null; };
+  window.alert = function() { toast('已跳过提示框 (alert)'); };
+  window.confirm = function() { toast('已取消确认框 (confirm)'); return false; };
+  window.prompt = function() { toast('已取消输入框 (prompt)'); return null; };
 })();

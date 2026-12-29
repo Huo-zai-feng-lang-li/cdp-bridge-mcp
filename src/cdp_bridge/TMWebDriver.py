@@ -1,4 +1,4 @@
-import json, threading, time, uuid, queue, socket, requests, traceback, sys
+import json, threading, time, uuid, socket, requests, sys
 from typing import Dict, Any, Optional, List
 from simple_websocket_server import WebSocketServer, WebSocket
 import bottle
@@ -7,12 +7,8 @@ from bottle import request
 def log(*args, **kwargs):
     print(*args, file=sys.stderr, flush=True, **kwargs)
 
-def _tlog(token, *args, **kwargs):
-    """Log with token prefix when token is meaningful."""
-    if token and token != '__default__':
-        print(f"[{token}]", *args, file=sys.stderr, flush=True, **kwargs)
-    else:
-        print(*args, file=sys.stderr, flush=True, **kwargs)
+def _tlog(_token, *args, **kwargs):
+    log(*args, **kwargs)
 
 
 def _is_listening(host: str, port: int, timeout: float = 0.5) -> bool:
@@ -52,8 +48,29 @@ class Session:
         self.disconnect_at = None
     def mark_disconnected(self):
         if self.disconnect_at is None:
-            log(f"Tab disconnected: {self.url} (Session: {self.id})")
+            log("Tab disconnected")
             self.disconnect_at = time.time()
+
+
+class _Pending:
+    def __init__(self, session, deadline):
+        self.session = session
+        self.client = session.ws_client
+        self.http_queue = session.http_queue
+        self.deadline = deadline
+        self.done = threading.Event()
+        self.disconnected = False
+
+    def send(self, ctx, mid, code):
+        if time.monotonic() >= self.deadline:
+            return
+        payload = {"id": mid, "code": code}
+        if self.http_queue is None:
+            payload["tabId"] = int(self.session.id)
+            self.client.send_message(json.dumps(payload))
+        else:
+            self.http_queue[mid] = json.dumps(payload)
+            ctx._changed.notify_all()
 
 
 class UserContext:
@@ -64,26 +81,49 @@ class UserContext:
         self.results: Dict[str, Any] = {}
         self.acks: Dict[str, bool] = {}
         self.default_session_id: Optional[str] = None
+        self._lock = threading.RLock()
+        self._changed = threading.Condition(self._lock)
+        self._pending: Dict[str, _Pending] = {}
         self.latest_session_id: Optional[str] = None
         self.created_at: float = time.time()
         self.last_active: float = time.time()
 
+    def receive(self, data, client=None):
+        mid = data.get("id")
+        with self._lock:
+            pending = self._pending.get(mid)
+            if not pending or pending.client is not client or pending.done.is_set():
+                return
+            if time.monotonic() >= pending.deadline:
+                return
+            kind = data.get("type")
+            if kind == "ack":
+                self.acks[mid] = True
+            elif kind in ("result", "error"):
+                self.results[mid] = {"success": kind == "result", "data": data.get(kind),
+                                     "newTabs": data.get("newTabs", [])}
+                pending.done.set()
+
+    def disconnect(self, client, session=None):
+        # Tab removal alone can precede a valid reply from the same socket.
+        with self._lock:
+            for pending in self._pending.values():
+                if pending.client is client and (session is None or pending.session is session):
+                    if not pending.done.is_set():
+                        pending.disconnected = True
+                        pending.done.set()
+
     def clean_sessions(self):
-        sids = list(self.sessions.keys())
-        now = time.time()
-        for sid in sids:
-            session = self.sessions.get(sid)
-            if not session:
-                continue
-            if not session.is_active():
-                if session.disconnect_at is None:
-                    session.mark_disconnected()
-                if session.disconnect_at and now - session.disconnect_at > 600:
+        with self._lock:
+            now = time.time()
+            for sid, session in list(self.sessions.items()):
+                if not session.is_active() and now - session.disconnect_at > 600:
                     del self.sessions[sid]
 
     def get_all_active_sessions(self):
-        return [{'id': session.id, **session.info} for session in self.sessions.values()
-                if session.is_active()]
+        with self._lock:
+            return [{**session.info, 'id': session.id} for session in self.sessions.values()
+                    if session.is_active()]
 
 
 class TokenManager:
@@ -111,7 +151,7 @@ class TokenManager:
             expired = [t for t, ctx in self.contexts.items()
                        if time.time() - ctx.last_active > max_idle and t != '__default__']
             for t in expired:
-                _tlog(t, "[TokenManager] Cleaning expired context")
+                log("[TokenManager] Cleaning expired context")
                 del self.contexts[t]
 
 
@@ -125,24 +165,33 @@ class TMWebDriver:
         else:
             self._default_ctx = UserContext("__default__")
 
-        # Legacy attributes for backward compat (delegate to default context in single-user mode)
+        self._promotion_lock = threading.Lock()
         self.is_remote = _is_listening(host, port + 1)
-        if not self.is_remote:
-            # `simple_websocket_server` sets SO_REUSEADDR, and Windows lets a second
-            # process bind a port that is already listened on. Fail loudly instead of
-            # silently binding a socket the extension will never reach.
-            if _is_listening(host, port):
-                raise RuntimeError(
-                    f"Another cdp_bridge instance already owns {host}:{port}, so the browser "
-                    "extension is attached to that process. Stop the other MCP client (or kill "
-                    "its python process) and retry."
-                )
-            self.start_ws_server()
-            self.start_http_server()
-        else:
+        if self.is_remote:
             self.remote = f'http://{self.host}:{self.port+1}/link'
-            log(f"Remote mode: another cdp_bridge master answers on {self.host}:{self.port+1}; "
-                f"this instance proxies it and will not listen on {self.host}:{self.port}")
+            log("Remote mode: proxying the existing cdp_bridge master")
+        elif _is_listening(host, port):
+            raise RuntimeError(f"Another process already owns the WebSocket port {port}.")
+        else:
+            self._start_local()
+
+    def _start_local(self):
+        # Claim the HTTP port synchronously before the reusable WS port.
+        http = self.start_http_server()
+        try:
+            self.start_ws_server()
+        except Exception:
+            http.shutdown()
+            http.server_close()
+            raise
+        self.is_remote = False
+
+    def _recover_master(self):
+        with self._promotion_lock:
+            if not self.is_remote or _is_listening(self.host, self.port + 1):
+                return
+            if not _is_listening(self.host, self.port):
+                self._start_local()
 
     def get_context(self, token: Optional[str] = None) -> UserContext:
         if not self.multi_user:
@@ -150,7 +199,7 @@ class TMWebDriver:
         if not token:
             return self.token_manager.get_context("__default__")
         if not self.token_manager.validate(token):
-            raise ValueError(f"Token rejected: {token}")
+            raise ValueError("Token rejected")
         return self.token_manager.get_context(token)
 
     # Backward-compatible properties that delegate to default context
@@ -178,48 +227,62 @@ class TMWebDriver:
         if not self.multi_user:
             self._default_ctx.latest_session_id = value
 
+    def _poll(self, ctx, data):
+        session_id = str(data["sessionId"])
+        info = {"url": data.get("url"), "title": data.get("title", ""), "type": "http"}
+        with ctx._changed:
+            ctx.clean_sessions()
+            session = ctx.sessions.get(session_id)
+            if not session:
+                session = ctx.sessions[session_id] = Session(session_id, info, {})
+            elif session.type == "http":
+                session.reconnect(session.http_queue, info)
+            elif session.is_active():
+                return json.dumps({"id": "", "ret": "use ws"})
+            else:
+                ctx.disconnect(session.ws_client, session)
+                session.reconnect({}, info)
+            ctx._changed.notify_all()
+            return self._next_http_command(ctx, session)
+
+    @staticmethod
+    def _next_http_command(ctx, session):
+        messages = session.http_queue
+        deadline = time.monotonic() + 5
+        while session.http_queue is messages:
+            ctx._changed.wait_for(lambda: messages or session.http_queue is not messages,
+                                  deadline - time.monotonic())
+            if not messages or session.http_queue is not messages:
+                break
+            mid = next(iter(messages))
+            payload = messages.pop(mid)
+            pending = ctx._pending.get(mid)
+            if pending and not pending.done.is_set() and time.monotonic() < pending.deadline:
+                ctx.acks[mid] = True
+                return payload
+        return json.dumps({"id": "", "ret": "next long-poll"})
+
     def start_http_server(self):
         self.app = app = bottle.Bottle()
 
-        @app.route('/api/longpoll', method=['GET', 'POST'])
+        @app.route("/api/longpoll", method=["GET", "POST"])
         def long_poll():
             data = request.json
-            token = data.get('token', '__default__') if self.multi_user else '__default__'
-            ctx = self.get_context(token)
-            session_id = data.get('sessionId')
-            session_info = {'url': data.get('url'), 'title': data.get('title', ''), 'type': 'http'}
-            if session_id not in ctx.sessions:
-                session = Session(session_id, session_info, queue.Queue())
-                _tlog(token, f"Browser http connected: {session.url} (Session: {session_id})")
-                ctx.sessions[session_id] = session
-            session = ctx.sessions[session_id]
-            if session.disconnect_at is not None and session.type != 'http': session.reconnect(queue.Queue(), session_info)
-            session.disconnect_at = None
-            if session.type == 'http': msgQ = session.http_queue
-            else: return json.dumps({"id": "", "ret": "use ws"})
-            session.connect_at = start_time = time.time()
-            while time.time() - start_time < 5:
-                try:
-                    msg = msgQ.get(timeout=0.2)
-                    try: ctx.acks[json.loads(msg).get('id','')] = True
-                    except: traceback.print_exc()
-                    return msg
-                except queue.Empty: continue
-            return json.dumps({"id": "", "ret": "next long-poll"})
+            ctx = self.get_context(data.get("token") if self.multi_user else None)
+            return self._poll(ctx, data)
 
-        @app.route('/api/result', method=['GET','POST'])
+        @app.route("/api/result", method=["GET", "POST"])
         def result():
             data = request.json
-            token = data.get('token', '__default__') if self.multi_user else '__default__'
-            ctx = self.get_context(token)
-            if data.get('type') == 'result':
-                ctx.results[data.get('id')] = {'success': True, 'data': data.get('result'), 'newTabs': data.get('newTabs', [])}
-            elif data.get('type') == 'error':
-                ctx.results[data.get('id')] = {'success': False, 'data': data.get('error'), 'newTabs': data.get('newTabs', [])}
-            return 'ok'
+            ctx = self.get_context(data.get("token") if self.multi_user else None)
+            ctx.receive(data)
+            return "ok"
 
         @app.route('/link', method=['GET','POST'])
         def link():
+            with self._promotion_lock:
+                if self.is_remote:
+                    raise ConnectionError("Bridge startup failed")
             data = request.json
             token = data.get('token') if self.multi_user else None
             if data.get('cmd') == 'get_all_sessions': return json.dumps({'r': self.get_all_sessions(token=token)}, ensure_ascii=False)
@@ -232,20 +295,25 @@ class TMWebDriver:
                 timeout = float(data.get('timeout', 10.0))
                 try:
                     result = self.execute_js(code, timeout=timeout, session_id=session_id, token=token)
-                    _tlog(token, '[remote result]', (str(code)[:50] + ' RESULT:' +str(result)[:50]).replace('\n', ' '))
                     return json.dumps({'r': result}, ensure_ascii=False)
                 except Exception as e:
                     return json.dumps({'r': {'error': str(e)}}, ensure_ascii=False)
             return 'ok'
-        def run():
-            from wsgiref.simple_server import make_server, WSGIServer, WSGIRequestHandler
-            from socketserver import ThreadingMixIn
-            class _T(ThreadingMixIn, WSGIServer): pass
-            class _H(WSGIRequestHandler):
-                def log_request(self, *a): pass
-            make_server(self.host, self.port+1, app, server_class=_T, handler_class=_H).serve_forever()
-        http_thread = threading.Thread(target=run, daemon=True)
-        http_thread.start()  
+        from wsgiref.simple_server import make_server, WSGIServer, WSGIRequestHandler
+        from socketserver import ThreadingMixIn
+
+        class _T(ThreadingMixIn, WSGIServer):
+            # The default backlog (5) can overflow on concurrent /link calls.
+            request_queue_size = 64
+            daemon_threads = True
+            allow_reuse_address = sys.platform != "win32"
+
+        class _H(WSGIRequestHandler):
+            def log_request(self, *a): pass
+
+        http = make_server(self.host, self.port + 1, app, server_class=_T, handler_class=_H)
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        return http
 
     def clean_sessions(self, token=None):
         ctx = self.get_context(token)
@@ -257,164 +325,187 @@ class TMWebDriver:
             def handle(self) -> None:
                 try:
                     data = json.loads(self.data)
-                    if data.get('type') in ['ext_ready', 'tabs_update']:
-                        token = data.get('token', '__default__') if driver.multi_user else '__default__'
+                    if data.get("type") in ("ext_ready", "tabs_update"):
+                        previous = getattr(self, "_token", "__default__")
+                        token = data.get("token", previous) if driver.multi_user else "__default__"
                         ctx = driver.get_context(token)
+                        if hasattr(self, "_token") and previous != token:
+                            driver._unregister_client(self)
                         self._token = token
-                        tabs = data.get('tabs', [])
-                        current_tab_ids = {str(tab['id']) for tab in tabs}
-                        _tlog(token, f"Received tabs update: {current_tab_ids}")
-                        for sid in list(ctx.sessions.keys()):
-                            sess = ctx.sessions[sid]
-                            if sess.type == 'ext_ws' and sid not in current_tab_ids:
-                                sess.mark_disconnected()
-                        for tab in tabs:
-                            session_id = str(tab['id'])
-                            session_info = {'url': tab.get('url'), 'title': tab.get('title', ''), 'connected_at': time.time(), 'type': 'ext_ws'}
-                            sess = ctx.sessions.get(session_id)
-                            if sess and sess.is_active() and sess.ws_client is self:
-                                sess.info = session_info
-                            else: driver._register_client(session_id, self, session_info, token=token)
-                    elif data.get('type') == 'ack':
-                        token = getattr(self, '_token', '__default__')
-                        ctx = driver.get_context(token)
-                        ctx.acks[data.get('id','')] = True
-                    elif data.get('type') == 'result':
-                        token = getattr(self, '_token', '__default__')
-                        ctx = driver.get_context(token)
-                        ctx.results[data.get('id')] = {'success': True, 'data': data.get('result'), 'newTabs': data.get('newTabs', [])}
-                    elif data.get('type') == 'error':
-                        token = getattr(self, '_token', '__default__')
-                        ctx = driver.get_context(token)
-                        ctx.results[data.get('id')] = {'success': False, 'data': data.get('error'), 'newTabs': data.get('newTabs', [])}
+                        driver._update_tabs(ctx, self, data)
+                    elif data.get("type") in ("ack", "result", "error"):
+                        ctx = driver.get_context(getattr(self, "_token", "__default__"))
+                        ctx.receive(data, self)
                 except Exception as e:
-                    _tlog(getattr(self, '_token', None), f"Error handling message: {e}")
-                    if hasattr(self, 'data'): _tlog(getattr(self, '_token', None), self.data)
-            def connected(self): _tlog(None, f"New connection from {self.address}")
+                    log("Error handling WebSocket message:", type(e).__name__)
+            def connected(self): log("New WebSocket connection")
             def handle_close(self):
-                _tlog(getattr(self, '_token', None), f"WS Connection closed: {self.address}")
                 driver._unregister_client(self)
 
-        self.server = WebSocketServer(self.host, self.port, JSExecutor)
+        # send_message queues frames; cap the idle loop delay without busy polling.
+        self.server = WebSocketServer(self.host, self.port, JSExecutor, select_interval=0.02)
         server_thread = threading.Thread(target=self.server.serve_forever)
         server_thread.daemon = True
         server_thread.start()
         log(f"WebSocket server running on ws://{self.host}:{self.port}")
 
+    def _update_tabs(self, ctx, client, data):
+        tabs = {str(tab["id"]): tab for tab in data.get("tabs", [])}
+        with ctx._changed:
+            for sid, session in ctx.sessions.items():
+                if session.ws_client is client and sid not in tabs:
+                    session.mark_disconnected()
+            for sid, tab in tabs.items():
+                info = {"url": tab.get("url"), "title": tab.get("title", ""),
+                        "connected_at": time.time(), "type": "ext_ws"}
+                session = ctx.sessions.get(sid)
+                if session and session.is_active():
+                    if session.ws_client is client:
+                        session.info = info
+                        continue
+                    if data["type"] != "ext_ready":
+                        continue
+                self._register_client(sid, client, info, token=ctx.token)
+            ctx.clean_sessions()
+
     def _register_client(self, session_id: str, client: WebSocket, session_info, token: Optional[str] = None) -> None:
         ctx = self.get_context(token)
-        is_new_session = session_id not in ctx.sessions
-
-        if is_new_session:
-            session = Session(session_id, session_info, client)
-            ctx.sessions[session_id] = session
-            _tlog(token, f"New tab connected: {session.url} (Session: {session_id})")
-        else:
-            session = ctx.sessions[session_id]
-            session.reconnect(client, session_info)
-            _tlog(token, f"Tab reconnected: {session.url} (Session: {session_id})")
-
-        ctx.latest_session_id = session_id
-        if ctx.default_session_id is None: ctx.default_session_id = session_id
+        with ctx._changed:
+            session = ctx.sessions.get(session_id)
+            if session:
+                if session.ws_client is not client:
+                    ctx.disconnect(session.ws_client, session)
+                session.reconnect(client, session_info)
+            else:
+                ctx.sessions[session_id] = Session(session_id, session_info, client)
+            ctx.latest_session_id = session_id
+            if ctx.default_session_id is None:
+                ctx.default_session_id = session_id
+            ctx._changed.notify_all()
 
     def _unregister_client(self, client: WebSocket) -> None:
         if self.multi_user:
-            for ctx in self.token_manager.contexts.values():
-                for session in ctx.sessions.values():
-                    if session.ws_client == client: session.mark_disconnected()
+            with self.token_manager._lock:
+                contexts = list(self.token_manager.contexts.values())
         else:
-            for session in self._default_ctx.sessions.values():
-                if session.ws_client == client: session.mark_disconnected()
+            contexts = [self._default_ctx]
+        for ctx in contexts:
+            with ctx._lock:
+                for session in ctx.sessions.values():
+                    if session.ws_client is client:
+                        session.mark_disconnected()
+                        session.ws_client = None
+                ctx.disconnect(client)
+
+    @staticmethod
+    def _select_session(ctx, session_id, deadline):
+        target = ctx.default_session_id if session_id is None else str(session_id)
+
+        def active():
+            session = ctx.sessions.get(target)
+            if session and session.is_active():
+                return session
+            if session_id is None:
+                return next((s for s in ctx.sessions.values() if s.is_active()), None)
+
+        session = ctx._changed.wait_for(active, min(3, deadline - time.monotonic()))
+        if not session:
+            raise ValueError(f"会话ID {target} 未连接")
+        if session.type not in ("http", "ext_ws"):
+            raise ValueError(f"Unsupported session type: {session.type}")
+        return session
 
     def execute_js(self, code, timeout=15, session_id=None, token=None) -> Any:
         ctx = self.get_context(token)
-        explicit_session = session_id is not None
-        if session_id is None: session_id = ctx.default_session_id
+        if not 0 < timeout <= threading.TIMEOUT_MAX:
+            raise ValueError("timeout must be positive and within the supported wait range")
         if self.is_remote:
-            _tlog(token, 'remote_execute_js')
-            cmd = {"cmd": "execute_js", "sessionId": session_id,
-                   "code": code, "timeout": str(timeout)}
+            target = ctx.default_session_id if session_id is None else session_id
+            cmd = {"cmd": "execute_js", "sessionId": target, "code": code, "timeout": str(timeout)}
             if token: cmd["token"] = token
-            response = self._remote_cmd(cmd).get('r', {})
-            if response.get('error'): raise Exception(response['error'])
+            response = self._remote_cmd(cmd)["r"]
+            if "error" in response: raise Exception(response["error"])
             return response
 
-        session = ctx.sessions.get(session_id)
-        if not session or not session.is_active():
-            time.sleep(3)
-            session = ctx.sessions.get(session_id)
-            if not session or not session.is_active():
-                if explicit_session:
-                    raise ValueError(f"会话ID {session_id} 未连接")
-                alive_sessions = [s for s in ctx.sessions.values() if s.is_active()]
-                if alive_sessions:
-                    session = alive_sessions[0]
-                    _tlog(token, f"会话 {session_id} 未连接，自动切换到最新活动会话: {session.id}")
-                    session_id = ctx.default_session_id = session.id
-                if not session or not session.is_active():
-                    raise ValueError(f"会话ID {session_id} 未连接")
+        deadline = time.monotonic() + timeout
+        mid = str(uuid.uuid4())
+        try:
+            with ctx._changed:
+                session = self._select_session(ctx, session_id, deadline)
+                pending = ctx._pending[mid] = _Pending(session, deadline)
+                pending.send(ctx, mid, code)
 
-        tp = session.type
-        if tp not in ('http', 'ext_ws'):
-            raise ValueError(f"Unsupported session type: {tp}")
-        exec_id = str(uuid.uuid4())
-        payload_dict = {'id': exec_id, 'code': code}
-        if tp == 'ext_ws': payload_dict['tabId'] = int(session.id)
-        payload = json.dumps(payload_dict)
+            pending.done.wait(deadline - time.monotonic())
+            with ctx._lock:
+                if pending.disconnected:
+                    raise ConnectionError("Browser connection lost; command was not retried")
+                result = ctx.results.get(mid)
+                if result is None:
+                    return self._timeout(pending, mid in ctx.acks, timeout)
+        finally:
+            with ctx._lock:
+                pending = ctx._pending.pop(mid, None)
+                if pending and pending.http_queue is not None:
+                    pending.http_queue.pop(mid, None)
+                ctx.acks.pop(mid, None)
+                ctx.results.pop(mid, None)
 
-        if tp == 'ext_ws': session.ws_client.send_message(payload)
-        elif tp == 'http': session.http_queue.put(payload)
+        if not result["success"]:
+            raise Exception(result["data"])
+        response = {"data": result["data"], "session_id": session.id}
+        if result["newTabs"]:
+            response["newTabs"] = [{k: v for k, v in tab.items() if k != "ts"}
+                                   for tab in result["newTabs"]]
+        return response
 
-        start_time = time.time()
-        ctx.clean_sessions()
-        hasjump = acked = False
-
-        while exec_id not in ctx.results:
-            time.sleep(0.2)
-            if not acked and exec_id in ctx.acks:
-                acked = True; start_time = time.time()
-            if tp == 'ext_ws':
-                if not session.is_active(): hasjump = True
-                if hasjump and session.is_active():
-                    return {'result': f"Session {session_id} reloaded.", "closed":1}
-            if time.time() - start_time > timeout:
-                if tp == 'ext_ws':
-                    if hasjump: return {'result': f"Session {session_id} reloaded and new page is loading...", 'closed':1}
-                    if acked: return {"result": f"No response data in {timeout}s (ACK received, script may still be running)"}
-                    return {"result": f"No response data in {timeout}s (no ACK, script may not have been delivered)"}
-                elif tp == 'http':
-                    if acked: return {"result": f"Session {session_id} no response in {timeout}s (delivered but no result)"}
-                    return {"result": f"Session {session_id} no response in {timeout}s (script not polled)"}
-
-        result = ctx.results.pop(exec_id)
-        if exec_id in ctx.acks: ctx.acks.pop(exec_id)
-        if not result['success']: raise Exception(result['data'])
-        rr = {'data': result['data']}
-        newtabs = result.get('newTabs', []); [x.pop('ts', None) for x in newtabs]
-        if newtabs: rr['newTabs'] = newtabs
-        return rr
+    @staticmethod
+    def _timeout(pending, acked, timeout):
+        sid = pending.session.id
+        if pending.http_queue is not None:
+            detail = "delivered but no result" if acked else "script not polled"
+            message = f"Session {sid} no response in {timeout}s ({detail})"
+        elif not pending.session.is_active():
+            return {"result": f"Session {sid} closed.", "closed": 1}
+        else:
+            detail = "ACK received, script may still be running" if acked else "no ACK, script may not have been delivered"
+            message = f"No response data in {timeout}s ({detail})"
+        return {"result": message, "timed_out": True}
 
     def _remote_cmd(self, cmd):
         try:
-            session = requests.Session()
-            session.trust_env = False
-            resp = session.post(self.remote, headers={"Content-Type": "application/json"}, json=cmd, timeout=30)
-            resp.raise_for_status()
-            if not resp.text.strip():
-                raise RuntimeError(f"TMWebDriver master returned an empty response for {cmd.get('cmd')}")
-            try:
-                return resp.json()
-            except ValueError as e:
-                snippet = resp.text[:200].replace("\n", " ")
-                raise RuntimeError(f"TMWebDriver master returned non-JSON response for {cmd.get('cmd')}: {snippet}") from e
-        except (ConnectionError, requests.exceptions.ConnectionError):
-            raise ConnectionError("TMWebDriver master未运行，看tmwebdriver_sop启动master")
+            with requests.Session() as session:
+                session.trust_env = False
+                budget = float(cmd.get("timeout", 25)) + 5
+                resp = session.post(self.remote, json=cmd, timeout=(3, budget), allow_redirects=False)
+                resp.raise_for_status()
+                if resp.is_redirect or not resp.text.strip():
+                    raise RuntimeError("TMWebDriver master returned no usable response")
+                try:
+                    data = resp.json()
+                except ValueError:
+                    raise RuntimeError("TMWebDriver master returned a non-JSON response") from None
+                if not isinstance(data, dict) or "r" not in data:
+                    raise RuntimeError("TMWebDriver master returned an invalid response")
+                return data
+        except (ConnectionError, requests.exceptions.ConnectionError) as exc:
+            # A lost reply does not prove the master exited. Never replay a write.
+            cause = exc
+            while cause is not None:
+                if isinstance(cause, ConnectionRefusedError):
+                    self._recover_master()
+                    break
+                cause = cause.__cause__ or cause.__context__
+            raise ConnectionError("TMWebDriver master unavailable; command was not retried") from None
 
     def get_all_sessions(self, token=None):
         if self.is_remote:
             cmd = {"cmd": "get_all_sessions"}
             if token: cmd["token"] = token
-            return self._remote_cmd(cmd).get('r', [])
+            try:
+                return self._remote_cmd(cmd)["r"]
+            except ConnectionError:
+                if self.is_remote:
+                    raise
         ctx = self.get_context(token)
         return ctx.get_all_active_sessions()
 
@@ -423,15 +514,12 @@ class TMWebDriver:
 
     def find_session(self, url_pattern: str, token=None):
         ctx = self.get_context(token)
-        if url_pattern == '':
-            session = ctx.sessions.get(ctx.latest_session_id)
-            return [(session.id, session.info)] if session else []
-        matching_sessions = []
-        for session in ctx.sessions.values():
-            if not session.is_active(): continue
-            if 'url' in session.info and url_pattern in session.info['url']:
-                matching_sessions.append((session.id, session.info))
-        return matching_sessions
+        with ctx._lock:
+            if url_pattern == "":
+                session = ctx.sessions.get(ctx.latest_session_id)
+                return [(session.id, session.info.copy())] if session and session.is_active() else []
+            return [(s.id, s.info.copy()) for s in ctx.sessions.values()
+                    if s.is_active() and url_pattern in (s.url or "")]
 
     def set_session(self, url_pattern: str, token=None) -> bool:
         ctx = self.get_context(token)
@@ -441,14 +529,13 @@ class TMWebDriver:
             matched = self._remote_cmd(cmd).get('r', [])
         else:
             matched = self.find_session(url_pattern, token=token)
-        if not matched: return _tlog(token, f"警告: 未找到URL包含 '{url_pattern}' 的会话")
-        if len(matched) > 1: _tlog(token, f"警告: 找到多个URL包含 '{url_pattern}' 的会话，选择第一个")
-        ctx.default_session_id, info = matched[0]
-        _tlog(token, f"成功设置默认会话: {ctx.default_session_id}: {info['url']}")
+        if not matched: return _tlog(token, "警告: 未找到匹配会话")
+        if len(matched) > 1: _tlog(token, "警告: 找到多个匹配会话，选择第一个")
+        ctx.default_session_id = matched[0][0]
         return ctx.default_session_id
 
     def jump(self, url, timeout=10, token=None, session_id=None):
-        self.execute_js(
+        return self.execute_js(
             f"window.location.href = {json.dumps(url, ensure_ascii=False)}",
             timeout=timeout,
             token=token,

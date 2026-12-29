@@ -5,6 +5,21 @@ async function semanticPageOperation(request) {
     const normalize = s => (s || '').replace(/\s+/g, ' ').trim();
     const stateKey = '__cdpBridgeSemanticStateV1';
   const lifetimeMs = 60000;
+  const maxStates = 8;
+  // 多个代理可各自 observe：按 page_revision 保存多份 refs，避免后者把前者手里的 ref 顶掉
+  const loadStates = () => {
+    const current = globalThis[stateKey];
+    if (current instanceof Map) return current;
+    const store = new Map();
+    if (current && current.pageRevision) store.set(current.pageRevision, current);
+    globalThis[stateKey] = store;
+    return store;
+  };
+  const purgeStates = store => {
+    const now = Date.now();
+    for (const [key, value] of [...store.entries()]) if (now > value.expiresAt) store.delete(key);
+    while (store.size > maxStates) store.delete(store.keys().next().value);
+  };
   if (!globalThis.__cdp_bridge_console_logs) {
     globalThis.__cdp_bridge_console_logs = [];
     globalThis.addEventListener('error', e => {
@@ -122,13 +137,30 @@ async function semanticPageOperation(request) {
     if (inferred) return inferred;
     return '';
   };
-  const visible = el => {
-    if (!el.isConnected || el.closest('[hidden], [aria-hidden="true"]')) return false;
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return false;
+  const visible = (el, initialStyle) => {
+    if (!el.isConnected) return false;
+    if (el.closest('#ljq-ind, [hidden], [aria-hidden="true"], [inert]')) return false;
+    if (typeof el.checkVisibility === 'function') {
+      try {
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true })) return false;
+      } catch (_) {}
+    } else {
+      let current = el;
+      while (current) {
+        const currentStyle = current === el && initialStyle ? initialStyle : getComputedStyle(current);
+        if (currentStyle.display === 'none' || currentStyle.visibility === 'hidden' || currentStyle.visibility === 'collapse' ||
+            currentStyle.opacity === '0' || currentStyle.contentVisibility === 'hidden') return false;
+        current = current.parentElement || current.getRootNode?.().host || null;
+      }
+    }
+    const style = initialStyle || getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+        style.opacity === '0' || style.pointerEvents === 'none' || style.contentVisibility === 'hidden') return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
+  const isDisabled = el => Boolean((typeof el.matches === 'function' && el.matches(':disabled')) ||
+    el.disabled || el.getAttribute('aria-disabled') === 'true');
   const describe = (el, ref) => {
     const rect = el.getBoundingClientRect();
     const description = {
@@ -136,7 +168,7 @@ async function semanticPageOperation(request) {
       role: roleOf(el),
       name: nameOf(el),
       tag: el.tagName.toLowerCase(),
-      disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+      disabled: isDisabled(el),
       in_viewport: rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth,
       bounds: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) }
     };
@@ -176,20 +208,16 @@ async function semanticPageOperation(request) {
         }
       }
       for (const el of root.querySelectorAll('div, span, i, svg')) {
-        if (seen.has(el) || !visible(el)) continue;
+        if (seen.has(el) || !(el.children.length === 0 || (el.tagName === 'SPAN' && el.textContent.trim().length < 30))) continue;
+        let style;
+        try { style = getComputedStyle(el); } catch (_) { continue; }
+        if (style.cursor !== 'pointer' || !visible(el, style)) continue;
         // 关键过滤：若子元素位于可交互按钮/链接/Tab内部，绝不独立作为候选控件
         if (el.closest('button, a, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], .el-button, [class*="-btn"], [class*="btn-"]')) {
           continue;
         }
-        if (el.children.length === 0 || (el.tagName === 'SPAN' && el.textContent.trim().length < 30)) {
-          try {
-            const style = getComputedStyle(el);
-            if (style.cursor === 'pointer') {
-              seen.add(el);
-              found.push(el);
-            }
-          } catch (_) {}
-        }
+        seen.add(el);
+        found.push(el);
       }
       for (const el of root.querySelectorAll('*')) if (el.shadowRoot) visit(el.shadowRoot);
     };
@@ -230,7 +258,9 @@ async function semanticPageOperation(request) {
     });
     const randomBytes = crypto.getRandomValues(new Uint8Array(16));
     const pageRevision = [...randomBytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    globalThis[stateKey] = { pageRevision, url: location.href, expiresAt: Date.now() + lifetimeMs, refs };
+    const store = loadStates();
+    store.set(pageRevision, { pageRevision, url: location.href, expiresAt: Date.now() + lifetimeMs, refs });
+    purgeStates(store);
     return {
       status: 'success', page_revision: pageRevision, expires_in_ms: lifetimeMs,
       url: location.href, title: document.title, controls, total_controls: all.length,
@@ -239,9 +269,10 @@ async function semanticPageOperation(request) {
   }
 
   if (request.method !== 'act') return { status: 'error', error: 'Unknown semantic operation' };
-  const state = globalThis[stateKey];
-  if (!state || request.page_revision !== state.pageRevision ||
-      location.href !== state.url || Date.now() > state.expiresAt) {
+  const store = loadStates();
+  const state = request.page_revision ? store.get(request.page_revision) : null;
+  if (!state || location.href !== state.url || Date.now() > state.expiresAt) {
+    if (state) store.delete(request.page_revision);
     return { status: 'stale', error: 'Observation expired or page changed. Call browser_observe again.' };
   }
   const target = state.refs.get(request.ref);
@@ -249,53 +280,72 @@ async function semanticPageOperation(request) {
     return { status: 'stale', error: 'Target changed or disappeared. Call browser_observe again.' };
   }
   const el = target.el;
-  if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+  if (isDisabled(el)) {
     return { status: 'error', error: 'Target is disabled.' };
   }
   if (!['click', 'fill', 'press', 'scroll', 'hover'].includes(request.action)) {
     return { status: 'error', error: 'action must be click, fill, press, scroll, or hover.' };
   }
   if (request.action === 'fill') {
+    let fillValue = String(request.value ?? '');
     const textInput = el instanceof HTMLInputElement && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'hidden'].includes(el.type);
     if (!textInput && !(el instanceof HTMLTextAreaElement) && !el.isContentEditable) {
       return { status: 'error', error: 'Target cannot be filled.' };
     }
+    if (el.readOnly || el.hasAttribute('readonly')) {
+      return { status: 'error', error: 'Target is read-only.' };
+    }
+    if (el instanceof HTMLInputElement && el.type.toLowerCase() === 'number') {
+      const value = fillValue.trim();
+      if (value && (!/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) || !Number.isFinite(Number(value)))) {
+        return { status: 'error', error: 'Invalid number value.' };
+      }
+      fillValue = value;
+    }
+    const type = el.type?.toLowerCase();
+    const lengthLimited = el instanceof HTMLTextAreaElement ||
+      (el instanceof HTMLInputElement && ['text', 'search', 'url', 'tel', 'email', 'password'].includes(type));
+    const maxLength = Number(el.maxLength);
+    if (lengthLimited && Number.isInteger(maxLength) && maxLength >= 0 && fillValue.length > maxLength) {
+      return { status: 'error', error: 'Value exceeds maxLength.' };
+    }
+    request = { ...request, value: fillValue };
   }
 
   const before = summary();
   const targetBefore = describe(el, request.ref);
   try {
-    const rect = el.getBoundingClientRect();
-    const clientX = Math.round(rect.left + rect.width / 2);
-    const clientY = Math.round(rect.top + rect.height / 2);
-    const mouseOpts = { bubbles: true, cancelable: true, clientX, clientY, view: window };
+    const mouseOptions = () => {
+      const rect = el.getBoundingClientRect();
+      return {
+        bubbles: true, cancelable: true, composed: true,
+        clientX: Math.round(rect.left + rect.width / 2),
+        clientY: Math.round(rect.top + rect.height / 2), view: window
+      };
+    };
 
     if (request.action === 'click') {
       try { el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' }); } catch (_) {}
       if (typeof el.focus === 'function') {
         try { el.focus(); } catch (_) {}
       }
+      const mouseOpts = mouseOptions();
+      const Pointer = globalThis.PointerEvent || globalThis.MouseEvent;
       
-      // 复合组件穿透：若是 el-range-editor/el-select/el-date-editor 内部的 input，同时触发外层容器 wrapper
-      const compWrapper = el.closest('.el-range-editor, .el-date-editor, .el-select__wrapper, .el-select');
-      if (compWrapper && compWrapper !== el) {
-        compWrapper.dispatchEvent(new MouseEvent('mousedown', mouseOpts));
-        compWrapper.dispatchEvent(new MouseEvent('mouseup', mouseOpts));
-        compWrapper.dispatchEvent(new MouseEvent('click', mouseOpts));
-      }
-
-      el.dispatchEvent(new PointerEvent('pointerdown', mouseOpts));
+      el.dispatchEvent(new Pointer('pointerdown', mouseOpts));
       el.dispatchEvent(new MouseEvent('mousedown', mouseOpts));
-      el.dispatchEvent(new PointerEvent('pointerup', mouseOpts));
+      el.dispatchEvent(new Pointer('pointerup', mouseOpts));
       el.dispatchEvent(new MouseEvent('mouseup', mouseOpts));
       el.click();
     } else if (request.action === 'hover') {
       try { el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' }); } catch (_) {}
-      el.dispatchEvent(new PointerEvent('pointerover', mouseOpts));
+      const mouseOpts = mouseOptions();
+      const Pointer = globalThis.PointerEvent || globalThis.MouseEvent;
+      el.dispatchEvent(new Pointer('pointerover', mouseOpts));
       el.dispatchEvent(new MouseEvent('mouseover', mouseOpts));
-      el.dispatchEvent(new PointerEvent('pointerenter', mouseOpts));
+      el.dispatchEvent(new Pointer('pointerenter', mouseOpts));
       el.dispatchEvent(new MouseEvent('mouseenter', mouseOpts));
-      el.dispatchEvent(new PointerEvent('pointermove', mouseOpts));
+      el.dispatchEvent(new Pointer('pointermove', mouseOpts));
       el.dispatchEvent(new MouseEvent('mousemove', mouseOpts));
       // 为 Element Plus 折叠菜单浮层留出 180ms 挂载时间
       await new Promise(r => setTimeout(r, 180));
@@ -305,11 +355,19 @@ async function semanticPageOperation(request) {
       if (typeof el.focus === 'function') el.focus();
       const keyCodeMap = { 'Enter': 13, 'Escape': 27, 'Tab': 9, 'Backspace': 8, 'ArrowDown': 40, 'ArrowUp': 38, 'Space': 32 };
       const keyCode = keyCodeMap[key] || (key.length === 1 ? key.charCodeAt(0) : 0);
-      const keyOpts = { key, code: key, which: keyCode, keyCode, bubbles: true, cancelable: true, view: window };
-      el.dispatchEvent(new KeyboardEvent('keydown', keyOpts));
-      el.dispatchEvent(new KeyboardEvent('keypress', keyOpts));
+      const keyOpts = { key, code: key, which: keyCode, keyCode, bubbles: true, cancelable: true, composed: true, view: window };
+      const keydown = new KeyboardEvent('keydown', keyOpts);
+      el.dispatchEvent(keydown);
+      let keypress;
+      if (!keydown.defaultPrevented) {
+        keypress = new KeyboardEvent('keypress', keyOpts);
+        el.dispatchEvent(keypress);
+      }
       el.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
-      if (key === 'Enter') {
+      const inputType = el instanceof HTMLInputElement ? el.type.toLowerCase() : '';
+      const canSubmit = el instanceof HTMLInputElement &&
+        !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden'].includes(inputType);
+      if (key === 'Enter' && canSubmit && !keydown.defaultPrevented && !keypress?.defaultPrevented) {
         const form = el.closest('form');
         if (form && typeof form.requestSubmit === 'function') {
           try { form.requestSubmit(); } catch (_) {}
@@ -335,6 +393,9 @@ async function semanticPageOperation(request) {
       const value = String(request.value ?? '');
       try { el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' }); } catch (_) {}
       if (typeof el.focus === 'function') el.focus();
+      if (!el.isConnected) return { status: 'stale', error: 'Target changed or disappeared. Call browser_observe again.' };
+      if (isDisabled(el)) return { status: 'error', error: 'Target is disabled.' };
+      if (el.readOnly || el.hasAttribute('readonly')) return { status: 'error', error: 'Target is read-only.' };
       if (el.isContentEditable) {
         el.textContent = value;
         try {
@@ -365,7 +426,7 @@ async function semanticPageOperation(request) {
     const urlChanged = before.url !== after.url;
     // 如果 URL 改变，说明发生了页面跳转，销毁 state；如果只是在当前页填写或点击，保留有效引用支持流水线操作！
     if (urlChanged) {
-      delete globalThis[stateKey];
+      store.delete(request.page_revision);
     } else {
       // 保持引用有效，更新该元素的 signature 避免由于输入内容改变被自身拦截
       target.signature = signatureOf(el);
@@ -386,4 +447,3 @@ async function semanticPageOperation(request) {
     return { status: 'error', error: `Internal semantic error: ${fatalErr.message || String(fatalErr)}`, stack: fatalErr.stack };
   }
 }
-

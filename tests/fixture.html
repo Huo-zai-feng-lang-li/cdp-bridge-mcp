@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <title>Bridge fixture A</title>
+</head>
+<body data-fixture="bridge-audit-1229" data-page="A">
+  <h1>CDP Bridge · 测试页 A</h1>
+  <form id="audit">
+    <label>订单编号 <input id="entry"></label>
+    <button id="ok" type="button">确认 A</button>
+    <input aria-label="只读" value="原值" readonly>
+    <input aria-label="数量" type="number">
+    <fieldset disabled><button type="button">禁用组</button></fieldset>
+    <div inert><button type="button">不可操作</button></div>
+    <div class="el-select"><input aria-label="组合输入"></div>
+    <button type="button" style="display:none">不应出现</button>
+  </form>
+  <div style="opacity:0"><button>透明按钮</button></div>
+  <span id="host"></span>
+  <output id="count">0</output>
+  <main></main>
+  <script>
+    const $ = s => document.querySelector(s);
+    document.body.dataset.submit = '0';
+    document.body.dataset.wrap = '0';
+    $('#audit').onsubmit = e => {
+      e.preventDefault();
+      document.body.dataset.submit++;
+    };
+    $('#entry').onkeydown = e => {
+      if (e.key === 'Enter') e.preventDefault();
+    };
+    $('#ok').onclick = () => $('#count').value = String(Number($('#count').value) + 1);
+    $('.el-select').onclick = () => document.body.dataset.wrap++;
+    $('#host').attachShadow({ mode: 'open' }).innerHTML = '<button>Shadow 确认</button>';
+  </script>
+</body>
+</html>
