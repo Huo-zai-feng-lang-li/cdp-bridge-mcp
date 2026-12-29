@@ -8,13 +8,14 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-Browser%20Bridge-green)](https://modelcontextprotocol.io/)
+[![Version](https://img.shields.io/badge/version-0.1.29-blue)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 [![GitHub](https://img.shields.io/badge/GitHub-Huo--zai--feng--lang--li%2Fcdp--bridge--mcp-black)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 
 </div>
 
 <p align="center">连接 MCP 客户端与真实浏览器会话的桥接服务。通过 Chromium 扩展复用已打开的页面、登录态和渲染结果，让 AI 读取页面、操作控件、执行 JavaScript、截图与导航。</p>
 
-<p align="center">中文 | <a href="./doc/README_EN.md">English</a></p>
+<p align="center">中文 | <a href="./doc/README_EN.md">English</a> · 当前版本：0.1.29</p>
 
 ## 快速开始
 
