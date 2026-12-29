@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
-    { name = "Unagi-cq" },
+    { name = "Huo-zai-feng-lang-li" },
 ]
 keywords = ["mcp", "browser", "cdp", "automation"]
 classifiers = [
@@ -41,10 +41,10 @@ cdp-bridge = "cdp_bridge:main"
 cdp-bridge-extension-path = "cdp_bridge:extension_path"
 
 [project.urls]
-Homepage = "https://github.com/Unagi-cq/cdp-bridge-mcp"
-Repository = "https://github.com/Unagi-cq/cdp-bridge-mcp"
-Documentation = "https://github.com/Unagi-cq/cdp-bridge-mcp/blob/main/README.md"
-Issues = "https://github.com/Unagi-cq/cdp-bridge-mcp/issues"
+Homepage = "https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp"
+Repository = "https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp"
+Documentation = "https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp/blob/main/README.md"
+Issues = "https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

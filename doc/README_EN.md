@@ -6,10 +6,9 @@
 
 <div align="center">
 
-[![PyPI](https://img.shields.io/pypi/v/cdp-bridge?label=PyPI)](https://pypi.org/project/cdp-bridge/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-Browser%20Bridge-green)](https://modelcontextprotocol.io/)
-[![GitHub](https://img.shields.io/badge/GitHub-Unagi--cq%2Fcdp--bridge--mcp-black)](https://github.com/Unagi-cq/cdp-bridge-mcp)
+[![GitHub](https://img.shields.io/badge/GitHub-Huo--zai--feng--lang--li%2Fcdp--bridge--mcp-black)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 
 </div>
 
@@ -31,7 +30,7 @@ CDP Bridge MCP is a bridge service that connects MCP clients to real browser ses
 
 CDP Bridge MCP is designed for scenarios where large language models need to work with a real browser. **Unlike stateless HTTP fetching, it connects to browser pages that are already open and already logged in, so it can reuse the browser's login state, cookies, page state, and rendered frontend result.**
 
-Repository: <https://github.com/Unagi-cq/cdp-bridge-mcp>
+Repository: <https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp>
 
 > This project is written and distributed in Python.
 

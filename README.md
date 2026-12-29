@@ -6,10 +6,9 @@
 
 <div align="center">
 
-[![PyPI](https://img.shields.io/pypi/v/cdp-bridge?label=PyPI)](https://pypi.org/project/cdp-bridge/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-Browser%20Bridge-green)](https://modelcontextprotocol.io/)
-[![GitHub](https://img.shields.io/badge/GitHub-Unagi--cq%2Fcdp--bridge--mcp-black)](https://github.com/Unagi-cq/cdp-bridge-mcp)
+[![GitHub](https://img.shields.io/badge/GitHub-Huo--zai--feng--lang--li%2Fcdp--bridge--mcp-black)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 
 </div>
 
@@ -31,7 +30,7 @@ CDP Bridge MCP 是一个连接 MCP 客户端与真实浏览器会话的桥接服
 
 CDP Bridge MCP 适合需要让大模型操作真实浏览器的场景。**和无状态 HTTP 抓取不同，它连接的是你已经登录、已经打开的浏览器页面，因此可以复用真实浏览器里的登录态、Cookie、页面状态和前端渲染结果。**
 
-代码仓库：<https://github.com/Unagi-cq/cdp-bridge-mcp>
+代码仓库：<https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp>
 
 > 本项目以Python语言编写并发布。 
 
