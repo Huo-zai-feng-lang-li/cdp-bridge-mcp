@@ -17,6 +17,16 @@
 
 <p align="center"><a href="../README.md">中文</a> | English · Current version: 0.1.29</p>
 
+## Why CDP Bridge MCP
+
+- **Reuse your logged-in session**: drive tabs that are already open and signed in inside your current Chrome / Chromium browser, reusing existing cookies, page state and rendered results. No cookie export, re-login or account migration.
+- **Small extension, no bundled browser**: the v0.1.29 extension package is about 150 KB and runs in the browser you already use. No Selenium / Playwright, no extra headless browser download and no remote-debugging port.
+- **Fewer tokens for models**: `browser_scan` returns simplified HTML or plain text; `browser_observe` returns structured controls (role, name, state, bounds and short-lived refs). Everyday reading, clicking and filling use DOM semantics instead of image recognition.
+- **One bridge, multiple concurrent clients**: several MCP clients can share the local master bridge, with requests isolated by ID and scoped to tabs. Local benchmark (Chrome, two test tabs, 24 concurrent requests × 3 rounds): 72/72 correct, per-round median latency 78–119 ms; hot control discovery on a 3,200-node page took about 11–17 ms.
+- **Local and safe by default**: the bridge communicates over loopback only; browser dialogs are non-blocking and cancel by default instead of confirming on your behalf. Connect only MCP clients you trust.
+
+> Benchmark figures come from one machine, one browser and fixed test pages. Actual speed depends on page complexity, browser environment and network.
+
 ## Quick start
 
 Requirements: Python 3.10+, Chrome or another Chromium browser, and an MCP client.
