@@ -172,7 +172,7 @@
       transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.24s linear,
         outline-color 0.25s ease;
     }
-    .hud-spotlight, .hud-frame.is-working { --hud-edge: 125 190 255; }
+    .hud-spotlight, .hud-frame.is-working { --hud-edge: 59 130 246; }
     @media (prefers-reduced-motion: no-preference) {
       .hud-frame.is-working {
         outline: none;
@@ -194,8 +194,8 @@
         position: absolute;
         inset: 0;
         transform-origin: top;
-        --crest: transparent 24%, rgb(var(--hud-edge) / 0.14) 38%, rgb(148 210 255 / 0.5) 50%,
-          rgb(224 243 255 / 0.7) 57%, rgb(96 165 250 / 0.4) 68%, transparent 90%;
+        --crest: transparent 24%, rgb(var(--hud-edge) / 0.14) 38%, rgb(96 165 250 / 0.5) 50%,
+          rgb(147 197 253 / 0.7) 57%, rgb(59 130 246 / 0.4) 68%, transparent 90%;
         background:
           radial-gradient(ellipse 70% 150% at 30% -60%, var(--crest)),
           radial-gradient(ellipse 52% 105% at 76% -32%, var(--crest)),
@@ -262,7 +262,7 @@
       from { opacity: 0; transform: translateX(-50%) translateY(-8px); }
     }
     @starting-style { .hud-pill.is-visible { opacity: 0; } }
-    .hud-pill.is-working { --hud-tint: 165 214 255; }
+    .hud-pill.is-working { --hud-tint: 147 197 253; }
     .hud-pill.is-paused, .hud-pill[data-outcome="unverified"] {
       --hud-tint: 252 211 77;
       border-color: rgb(var(--hud-tint) / 0.32);

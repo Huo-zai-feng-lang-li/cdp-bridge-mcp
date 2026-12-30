@@ -260,10 +260,10 @@ test('working waves, focus brackets and pulse use light blue without changing re
   p.sendHud({ phase: 'start' });
   const frame = p.part('frame');
   const css = p.hud().shadowRoot.children[0].textContent;
-  assert.ok(css.includes('.hud-spotlight, .hud-frame.is-working { --hud-edge: 125 190 255; }'));
-  assert.ok(css.includes('.hud-pill.is-working { --hud-tint: 165 214 255; }'));
+  assert.ok(css.includes('.hud-spotlight, .hud-frame.is-working { --hud-edge: 59 130 246; }'));
+  assert.ok(css.includes('.hud-pill.is-working { --hud-tint: 147 197 253; }'));
   const crest = css.split('--crest:')[1].split(';')[0];
-  for (const color of ['148 210 255', '224 243 255', '96 165 250']) assert.ok(crest.includes(color));
+  for (const color of ['96 165 250', '147 197 253', '59 130 246']) assert.ok(crest.includes(color));
   assert.match(css, /[.]hud-spotlight [{][^}]*color: rgb[(]var[(]--hud-edge[)][)]/);
   assert.match(css, /[.]hud-frame [{][^}]*--hud-edge: 16 185 129;/);
   assert.match(css, /[.]hud-frame[.]is-paused, [.]hud-frame\[data-outcome="unverified"\] [{] --hud-edge: 245 158 11;/);
