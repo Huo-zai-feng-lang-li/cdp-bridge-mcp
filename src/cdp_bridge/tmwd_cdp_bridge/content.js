@@ -1,172 +1,700 @@
-;(function(){ if (/streamlit/i.test(document.title)) return;
+;(function () {
+  if (window.self !== window.top) return;
+  installEditGuard();
 
-// Indicator badge at bottom-right (userscript style)
-(function(){
-  if(window.self!==window.top)return;
+  const HUD_ID = 'cdp-bridge-hud-root';
+  const LABEL_HOLD_MS = 700;
+  const QUIET_MS = 550;
+  const FADE_OUT_MS = 2200;
+  const SPOTLIGHT_MS = 780;
+  const RESULTS = { success: '操作已完成', error: '操作失败', unverified: '操作结果未确认' };
+  const setTabMarker = createTabMarker();
 
-  let badgeEl=null, noticeEl=null;
+  let hostEl = null;
+  let shadow = null;
+  let frameEl = null;
+  let pillEl = null;
+  let dotEl = null;
+  let labelEl = null;
+  let toggleBtn = null;
+  let spotlightEl = null;
 
-  function createStyle(){
-    if(document.getElementById('ljq-ind-style'))return;
-    const style=document.createElement('style');
-    style.id='ljq-ind-style';
-    style.textContent=`
-      #ljq-ind{position:fixed;right:14px;bottom:14px;display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 11px;border:1px solid rgba(18,24,38,.10);border-radius:999px;background:rgba(255,255,255,.92);color:#182033;font:500 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;letter-spacing:0;box-shadow:0 6px 18px rgba(18,24,38,.12);z-index:2147483647;cursor:grab;touch-action:none;user-select:none;opacity:.82;backdrop-filter:saturate(140%) blur(10px);-webkit-backdrop-filter:saturate(140%) blur(10px);transition:opacity .16s ease, transform .16s ease, box-shadow .16s ease, border-color .16s ease;}
-      #ljq-ind:hover{opacity:1;transform:translateY(-1px);border-color:rgba(23,122,92,.22);box-shadow:0 10px 24px rgba(18,24,38,.16);}
-      #ljq-ind:active{transform:translateY(0);box-shadow:0 4px 12px rgba(18,24,38,.14);}
-      #ljq-ind .ljq-ind-dot{width:7px;height:7px;border-radius:50%;background:#8591a1;box-shadow:0 0 0 3px rgba(133,145,161,.14);flex:0 0 auto;}
-      #ljq-ind .ljq-ind-text{white-space:nowrap;}
-      #ljq-ind .ljq-ind-close{display:inline-flex;align-items:center;justify-content:center;width:17px;height:17px;margin-left:1px;border-radius:50%;font-size:13px;line-height:1;color:#8e98a9;cursor:pointer;flex:0 0 auto;transition:color .12s ease,background .12s ease;}
-      #ljq-ind .ljq-ind-close:hover{color:#4c566a;background:rgba(18,24,38,.07);}
-    `;
-    (document.head||document.documentElement).appendChild(style);
+  // The preference may arrive after the first activity message. Do not flash a disabled HUD.
+  let hudDisabled = true;
+  let preferenceVersion = 0;
+  let isPaused = false;
+  let pauseVersion = 0;
+  let pausePending = false;
+  let pauseError = '';
+  let activeOps = 0;
+  let activity = '';
+  let outcome = '';
+  let holdUntil = 0;
+  let displayTimer = null;
+  let latestSuccess = '';
+  let busyAlert = false;
+  let hideTimer = null;
+  let spotlightTimer = null;
+
+  // Track intent before the first observe, without storing characters, values, or events.
+  function installEditGuard() {
+    const edits = new WeakMap();
+    const textTypes = new Set(['text', 'search', 'tel', 'url', 'email', 'password', 'number',
+      'date', 'time', 'datetime-local', 'week', 'month']);
+    const isEditor = el => el.isContentEditable || el.localName === 'textarea' ||
+      (el.localName === 'input' && textTypes.has(el.type));
+
+    function editingKey(event, el) {
+      if (event.key === 'Delete' || event.key === 'Backspace') return true;
+      if (event.key === 'Enter') return el.isContentEditable || el.localName === 'textarea';
+      return !event.ctrlKey && !event.metaKey && !event.altKey && event.key?.length === 1;
+    }
+
+    function capture(event) {
+      if (!event.isTrusted) return;
+      const el = event.composedPath()[0];
+      if (!el || globalThis.__cdpBridgeOwnEdit?.(el, event) || event.type === 'keyup') return;
+      if (!isEditor(el) || el.disabled || el.readOnly) return;
+      if (event.type === 'keydown' && !editingKey(event, el)) return;
+      const composing = event.type === 'compositionstart' ||
+        (event.type !== 'compositionend' && Boolean(edits.get(el)?.composing));
+      edits.set(el, { at: performance.now(), composing });
+    }
+
+    const options = { capture: true, passive: true };
+    for (const type of ['input', 'compositionstart', 'compositionend', 'keydown', 'keyup']) {
+      window.addEventListener(type, capture, options);
+    }
+    window.addEventListener('blur', event => {
+      if (!event.isTrusted) return;
+      const edit = edits.get(event.composedPath()[0]);
+      if (edit) edit.composing = false; // compositionend can be lost on focus change
+    }, options);
+    globalThis.__cdpBridgeIsEditing = el => {
+      const edit = edits.get(el);
+      return Boolean(edit && (edit.composing || performance.now() - edit.at < 1500));
+    };
   }
 
-  function showBridgeNotice(message){
-    if(!document.getElementById('tmwd-bridge-notice-style')){
-      const s=document.createElement('style');
-      s.id='tmwd-bridge-notice-style';
-      s.textContent=`
-        .tmwd-bridge-notice{position:fixed;right:14px;bottom:52px;z-index:2147483647;width:min(360px,calc(100vw - 28px));display:grid;grid-template-columns:26px 1fr;gap:10px;align-items:start;padding:12px 13px;border:1px solid rgba(18,24,38,.10);border-radius:12px;background:rgba(255,255,255,.95);color:#182033;box-shadow:0 10px 28px rgba(18,24,38,.14);font:400 13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;letter-spacing:0;opacity:0;transform:translateY(6px);transition:opacity .18s ease,transform .18s ease;backdrop-filter:saturate(140%) blur(10px);-webkit-backdrop-filter:saturate(140%) blur(10px);}
-        .tmwd-bridge-notice.is-visible{opacity:1;transform:translateY(0);}
-        .tmwd-bridge-notice-icon{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;background:#eef8f3;color:#168456;font:700 13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
-        .tmwd-bridge-notice-title{color:#182033;font-weight:650;margin:0 0 3px;}
-        .tmwd-bridge-notice-message{color:#4c566a;margin:0;max-height:96px;overflow:hidden;word-break:break-word;}
-      `;
-      (document.head||document.documentElement).appendChild(s);
+  // Strip only our current prefix, never restore an old snapshot over a page's newer title.
+  function createTabMarker() {
+    const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+    const frameMs = 150;
+    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    let frame = -1, timer = null;
+    let prefix = '';
+    let observer, watchedHead;
+    let retry = null, retryAfter = 0;
+
+    function pageTitle() {
+      const title = document.title;
+      if (!prefix) return title;
+      if (title === prefix) return '';
+      return title.startsWith(prefix + ' ') ? title.slice(prefix.length + 1) : title;
     }
-    noticeEl?.remove();
-    const n=document.createElement('div');
-    n.className='tmwd-bridge-notice';
-    n.innerHTML='<div class="tmwd-bridge-notice-icon">i</div><div><div class="tmwd-bridge-notice-title">CDP Bridge</div><p class="tmwd-bridge-notice-message"></p></div>';
-    n.querySelector('.tmwd-bridge-notice-message').textContent=message;
-    (document.body||document.documentElement).appendChild(n);
-    noticeEl=n;
-    requestAnimationFrame(()=>n.classList.add('is-visible'));
-    setTimeout(()=>n.classList.remove('is-visible'),3200);
-    setTimeout(()=>{n.remove();if(noticeEl===n)noticeEl=null;},3450);
+    globalThis.__cdpBridgePageTitle = pageTitle;
+
+    function refresh() {
+      if (!prefix || retry !== null) return;
+      if (watchedHead === document.head && pageTitle() !== document.title) return;
+      // An app can enforce its own title in a mutation callback. Never fight it in a microtask loop.
+      const delay = retryAfter - performance.now();
+      if (delay <= 0) update(prefix);
+      else if (timer === null) retry = setTimeout(() => update(prefix), delay); // A pending frame also repairs the title.
+    }
+
+    function update(next) {
+      if (!prefix && (!next || !document.documentElement)) return;
+      clearTimeout(retry);
+      retry = null;
+      const title = pageTitle();
+      const display = next && title ? `${next} ${title}` : next || title;
+      if (next === prefix && document.title === display && watchedHead === document.head) return;
+      observer?.disconnect();
+      retryAfter = next === prefix ? performance.now() + frameMs : 0;
+      if (document.title !== display) document.title = display;
+      prefix = next;
+      watchedHead = prefix ? document.head : null;
+      if (!prefix || !document.documentElement) return;
+      observer ??= new MutationObserver(refresh);
+      observer.observe(document.documentElement, { childList: true });
+      if (watchedHead) observer.observe(watchedHead, { childList: true, subtree: true, characterData: true });
+    }
+
+    function render(visible) {
+      const spin = visible && !isPaused && activeOps > 0 && !reducedMotion?.matches;
+      if (!spin) {
+        clearTimeout(timer);
+        timer = null;
+        frame = -1;
+      }
+      const working = frame < 0 ? '[AI 操作中]' : `[${frames[frame]} AI 操作中]`;
+      update(!visible ? '' : isPaused ? '[AI 暂停]' : working);
+      // Sub-frame bursts keep one static marker instead of flashing on every start/end.
+      if (spin && prefix && timer === null) {
+        timer = setTimeout(() => {
+          timer = null;
+          frame = (frame + 1) % frames.length;
+          render(true);
+        }, frameMs);
+      }
+    }
+    reducedMotion?.addEventListener('change', () => { if (prefix) render(true); });
+    return render;
   }
 
-  function createBadge(savedPosition){
-    if(document.getElementById('ljq-ind'))return;
-    createStyle();
-
-    const d=document.createElement('div');
-    d.id='ljq-ind';
-    d.setAttribute('role','button');
-    d.setAttribute('aria-label','CDP Bridge 扩展信息');
-    d.title='CDP Bridge 扩展已加载';
-    d.innerHTML='<span class="ljq-ind-dot"></span><span class="ljq-ind-text">CDP Bridge</span><span class="ljq-ind-close" title="关闭浮标">×</span>';
-
-    if(savedPosition){
-      d.style.left=savedPosition.left+'px';d.style.top=savedPosition.top+'px';
-      d.style.right='auto';d.style.bottom='auto';
+  const CSS_TEXT = `
+    :host { all: initial; }
+    .hud-frame {
+      --hud-edge: 16 185 129;
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 2147483646;
+      overflow: clip;
+      border-radius: 0;
+      color: rgb(var(--hud-edge));
+      outline: 1px solid rgb(var(--hud-edge) / 0.48);
+      outline-offset: -1px;
+      --arm: clamp(28px, 4.5vmin, 40px);
+      --mark: currentColor calc(100% - 8px), transparent 0 calc(100% - 4px), currentColor 0;
+      background:
+        linear-gradient(to right, var(--mark)) left top / var(--arm) 3px,
+        linear-gradient(to left, var(--mark)) right top / var(--arm) 3px,
+        linear-gradient(to right, var(--mark)) left bottom / var(--arm) 3px,
+        linear-gradient(to left, var(--mark)) right bottom / var(--arm) 3px,
+        linear-gradient(to bottom, var(--mark)) left top / 3px var(--arm),
+        linear-gradient(to top, var(--mark)) left bottom / 3px var(--arm),
+        linear-gradient(to bottom, var(--mark)) right top / 3px var(--arm),
+        linear-gradient(to top, var(--mark)) right bottom / 3px var(--arm);
+      background-repeat: no-repeat;
+      opacity: 0;
+      visibility: hidden;
+      transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.24s linear;
     }
-
-    const close=d.querySelector('.ljq-ind-close');
-    let drag=null, dragged=false;
-    d.addEventListener('pointerdown',e=>{
-      if(drag||!e.isPrimary||e.button!==0||e.target===close)return;
-      d.setPointerCapture(e.pointerId);
-      const {left,top}=d.getBoundingClientRect();
-      drag={id:e.pointerId,x:e.clientX,y:e.clientY,left,top,style:d.style.cssText};
-      dragged=false;
-    });
-    d.addEventListener('pointermove',e=>{
-      if(e.pointerId!==drag?.id)return;
-      const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
-      if(!dragged){
-        if(Math.abs(dx)<=3&&Math.abs(dy)<=3)return;
-        dragged=true;
-        d.style.right='auto';d.style.bottom='auto';
-        d.style.cursor='grabbing';d.style.transition='none';
+    /* Each axis moves a pair of 3px edge markers, never the frame itself. */
+    @media (prefers-reduced-motion: no-preference) {
+      .hud-frame.is-visible:not(.is-paused)[data-outcome=""]::before,
+      .hud-frame.is-visible:not(.is-paused)[data-outcome=""]::after {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: 0;
+        --trail: transparent, currentColor calc(100% - 20px), currentColor calc(100% - 14px),
+          transparent 0 calc(100% - 10px), currentColor 0;
       }
-      d.style.left=(drag.left+dx)+'px';d.style.top=(drag.top+dy)+'px';
-    });
-    function endDrag(e){
-      if(e.pointerId!==drag?.id)return;
-      const previousStyle=drag.style;
-      drag=null;
-      if(!dragged)return;
-      if(e.type!=='pointerup'){
-        d.style.cssText=previousStyle;
-        dragged=false;
-        return;
+      .hud-frame.is-working::before {
+        width: clamp(96px, 16vw, 216px);
+        height: 100%;
+        --scan: linear-gradient(to right, var(--trail));
+        background: var(--scan) top / 100% 3px no-repeat, var(--scan) bottom / 100% 3px no-repeat;
+        animation: cdpScanX 3.8s linear -0.8s infinite;
       }
-      d.style.cursor='grab';d.style.transition='';
-      const {left,top}=d.getBoundingClientRect();
-      chrome.storage.local.set({badgePosition:{left,top}});
+      .hud-frame.is-working::after {
+        width: 100%;
+        height: clamp(96px, 16vh, 216px);
+        --scan: linear-gradient(to bottom, var(--trail));
+        background: var(--scan) left / 3px 100% no-repeat, var(--scan) right / 3px 100% no-repeat;
+        animation: cdpScanY 3.2s linear -1.8s infinite;
+      }
+      @keyframes cdpScanX {
+        from { transform: translateX(-100%); }
+        to { transform: translateX(100vw); }
+      }
+      @keyframes cdpScanY {
+        from { transform: translateY(-100%); }
+        to { transform: translateY(100vh); }
+      }
     }
-    d.addEventListener('pointerup',endDrag);
-    d.addEventListener('pointercancel',endDrag);
-    d.addEventListener('lostpointercapture',endDrag);
-    close.addEventListener('click',e=>{
+    .hud-frame.is-visible { opacity: 1; visibility: visible; }
+    .hud-frame.is-paused, .hud-frame[data-outcome="unverified"] { --hud-edge: 245 158 11; }
+    .hud-frame[data-outcome="error"] { --hud-edge: 244 63 94; }
+    .hud-pill {
+      --hud-tint: 110 231 183;
+      position: fixed;
+      top: 14px;
+      left: 50%;
+      z-index: 2147483647;
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      box-sizing: border-box;
+      width: 420px;
+      max-width: calc(100vw - 16px);
+      padding: 4px 16px 4px 12px;
+      border-radius: 999px;
+      border: 1px solid rgb(255 255 255 / 0.16);
+      background: radial-gradient(176px 88px at 28px 50%, rgb(var(--hud-tint) / 0.09), transparent),
+        rgb(15 23 42 / 0.94);
+      color: #f8fafc;
+      font: 500 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      letter-spacing: 0.01em;
+      box-shadow: 0 12px 32px rgb(2 6 23 / 0.19), 0 2px 6px rgb(2 6 23 / 0.14),
+        inset 0 1px 0 rgb(255 255 255 / 0.08);
+      backdrop-filter: saturate(160%) blur(14px);
+      -webkit-backdrop-filter: saturate(160%) blur(14px);
+      pointer-events: none;
+      user-select: none;
+      opacity: 0;
+      visibility: hidden;
+      transform: translateX(-50%);
+      transition: opacity 0.18s ease-out, visibility 0s 0.18s, border-color 0.2s ease;
+    }
+    .hud-pill.is-bottom { top: auto; bottom: 14px; }
+    .hud-pill.is-visible { opacity: 1; visibility: visible; transition-delay: 0s; }
+    @starting-style { .hud-pill.is-visible { opacity: 0; } }
+    .hud-pill.is-paused, .hud-pill[data-outcome="unverified"] {
+      --hud-tint: 252 211 77;
+      border-color: rgb(var(--hud-tint) / 0.4);
+    }
+    .hud-pill[data-outcome="error"] {
+      --hud-tint: 253 164 175;
+      border-color: rgb(var(--hud-tint) / 0.4);
+    }
+    .hud-dot {
+      position: relative;
+      display: grid;
+      place-items: center;
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      flex: 0 0 auto;
+      color: rgb(var(--hud-tint));
+      background: rgb(var(--hud-tint) / 0.12);
+      box-shadow: inset 0 0 0 1px rgb(var(--hud-tint) / 0.2);
+    }
+    .hud-dot::before {
+      content: "";
+      width: 3px;
+      height: 16px;
+      border-radius: 3px;
+      background: currentColor;
+    }
+    .hud-pill:not(.is-paused)[data-outcome=""] .hud-dot::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      margin: auto;
+      width: 3px;
+      height: 11px;
+      border-radius: 3px;
+      box-shadow: -6px 0 currentColor, 6px 0 currentColor;
+    }
+    .hud-pill.is-working .hud-dot::before { animation: cdpBeat 1.1s ease-in-out infinite; }
+    .hud-pill.is-working .hud-dot::after { animation: cdpBeat 1.1s ease-in-out -0.55s infinite; }
+    @keyframes cdpBeat { 50% { transform: scaleY(0.64); } }
+    .hud-pill[data-outcome="success"] .hud-dot::before {
+      width: 6px;
+      height: 12px;
+      background: none;
+      border: solid currentColor;
+      border-width: 0 2px 2px 0;
+      border-radius: 1px;
+      transform: translateY(-2px) rotate(45deg);
+    }
+    .hud-pill.is-paused .hud-dot::before {
+      width: 10px;
+      height: 14px;
+      border-radius: 1px;
+      background: linear-gradient(to right, currentColor 30%, transparent 30% 70%, currentColor 70%);
+    }
+    .hud-pill:is([data-outcome="error"], [data-outcome="unverified"]) .hud-dot::before {
+      width: 3px;
+      height: 16px;
+      background: linear-gradient(currentColor 65%, transparent 65% 80%, currentColor 80%);
+    }
+    .hud-label {
+      flex: 1 1 0;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      line-height: 1.4;
+    }
+    .hud-btn {
+      pointer-events: none;
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      box-sizing: border-box;
+      white-space: nowrap;
+      border: 0;
+      border-block: 4px solid transparent;
+      min-height: 44px;
+      min-width: 72px;
+      padding: 0;
+      border-radius: 8px;
+      background: rgb(255 255 255 / 0.13) padding-box;
+      box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.12);
+      color: #f8fafc;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 0.15s ease, transform 0.12s ease;
+      flex: 0 0 80px;
+    }
+    .hud-pill.is-visible .hud-btn { pointer-events: auto; }
+    .hud-btn::before {
+      content: "";
+      width: 8px;
+      height: 10px;
+      background: linear-gradient(to right, currentColor 2px, transparent 2px 6px, currentColor 6px);
+    }
+    @media (max-width: 160px) {
+      .hud-pill { padding: 4px; gap: 4px; }
+      .hud-dot { display: none; }
+    }
+    .hud-btn:hover { background-color: rgb(255 255 255 / 0.2); }
+    .hud-btn:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+    .hud-btn[aria-disabled="true"] { cursor: wait; opacity: 0.8; }
+    .hud-btn:active { transform: scale(0.98); }
+    .hud-pill.is-paused .hud-btn {
+      background-color: #fcd34d;
+      color: #182033;
+    }
+    .hud-pill.is-paused .hud-btn::before {
+      background: currentColor;
+      clip-path: polygon(0 0, 100% 50%, 0 100%);
+    }
+    .hud-pill.is-paused .hud-btn:hover { background-color: #fde68a; }
+    .hud-spotlight {
+      position: fixed;
+      box-sizing: border-box;
+      top: 0; left: 0;
+      width: 0; height: 0;
+      z-index: 2147483646;
+      pointer-events: none;
+      border-radius: 8px;
+      color: rgb(16 185 129);
+      border: 1px solid rgb(16 185 129 / 0.72);
+      background: rgb(16 185 129 / 0.05);
+      box-shadow: 0 0 0 2px rgb(16 185 129 / 0.12);
+      opacity: 0; visibility: hidden;
+      transition: opacity 0.18s ease-out, visibility 0.18s linear;
+      --lock: cdpLock;
+    }
+    .hud-spotlight.is-visible { opacity: 1; visibility: visible; transition: none; }
+    .hud-spotlight::before, .hud-spotlight::after {
+      content: ""; position: absolute; inset: -2px auto -2px -2px;
+      width: min(12px, 50%);
+      border: 2px solid; border-right: 0; border-radius: 9px 0 0 9px;
+      mask: linear-gradient(#000 12px, transparent 12px calc(100% - 12px), #000 0);
+    }
+    .hud-spotlight::after { left: auto; right: -2px; scale: -1 1; }
+    .hud-spotlight.is-visible::before, .hud-spotlight.is-visible::after {
+      animation: var(--lock) 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    /* Alternate names to relock on a new box without forcing layout. */
+    .hud-spotlight.is-alt { --lock: cdpRelock; }
+    @keyframes cdpLock { from { opacity: 0.3; transform: translateX(-5px); } }
+    @keyframes cdpRelock { from { opacity: 0.3; transform: translateX(-5px); } }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+    }
+  `;
+
+  function ensureHud() {
+    if (hostEl && hostEl.isConnected) return true;
+    const mount = document.documentElement || document.body;
+    if (!mount) return false;
+
+    const existing = document.getElementById(HUD_ID);
+    if (existing?.shadowRoot?.querySelector('.hud-pill')) existing.remove();
+
+    hostEl = document.createElement('div');
+    hostEl.id = HUD_ID;
+    hostEl.style.cssText = 'all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+
+    shadow = hostEl.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = CSS_TEXT;
+
+    frameEl = document.createElement('div');
+    frameEl.className = 'hud-frame';
+    frameEl.setAttribute('aria-hidden', 'true');
+
+    spotlightEl = document.createElement('div');
+    spotlightEl.className = 'hud-spotlight';
+    spotlightEl.setAttribute('aria-hidden', 'true');
+
+    pillEl = document.createElement('div');
+    pillEl.className = 'hud-pill';
+
+    dotEl = document.createElement('span');
+    dotEl.className = 'hud-dot';
+    dotEl.setAttribute('aria-hidden', 'true');
+
+    labelEl = document.createElement('span');
+    labelEl.className = 'hud-label';
+    labelEl.setAttribute('role', 'status');
+    labelEl.setAttribute('aria-live', 'polite');
+    labelEl.setAttribute('aria-atomic', 'true');
+
+    toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'hud-btn';
+    toggleBtn.setAttribute('aria-description', '暂停只阻止后续操作，不撤销已开始的操作。右键可将提示移到另一侧。');
+    // Pointer use should not blur an in-progress edit. Keyboard activation remains native.
+    toggleBtn.addEventListener('mousedown', e => e.preventDefault());
+    toggleBtn.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      if (e.isTrusted) pillEl.classList.toggle('is-bottom');
+    });
+    toggleBtn.addEventListener('blur', scheduleFadeOut);
+    toggleBtn.addEventListener('click', (e) => {
+      e.preventDefault();
       e.stopPropagation();
-      hideBadge();
-      chrome.storage.local.set({badgeHidden:true});
+      if (!e.isTrusted || pausePending) return;
+      syncPause(!isPaused);
     });
-    d.addEventListener('click',()=>{
-      if(dragged){dragged=false;return;}
-      showBridgeNotice('扩展已加载，未检测连接状态。');
+
+    pillEl.appendChild(dotEl);
+    pillEl.appendChild(labelEl);
+    pillEl.appendChild(toggleBtn);
+
+    shadow.appendChild(style);
+    shadow.appendChild(frameEl);
+    shadow.appendChild(spotlightEl);
+    shadow.appendChild(pillEl);
+
+    mount.appendChild(hostEl);
+    return true;
+  }
+
+  function clearHideTimer() {
+    if (hideTimer !== null) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+  }
+
+  function currentLabel() {
+    if (pauseError) return pauseError;
+    if (pausePending) return isPaused ? '正在恢复 AI…' : '正在暂停 AI…';
+    if (isPaused) return '已暂停 AI · 已阻止后续操作';
+    if (hudDisabled) return '';
+    return busyAlert ? `${activity} · 其他操作进行中` : activity;
+  }
+
+  function renderHud() {
+    setTabMarker(!hudDisabled && Boolean(isPaused || activity || outcome));
+    const label = currentLabel();
+    if (!label) {
+      frameEl?.classList.remove('is-visible', 'is-paused', 'is-working');
+      pillEl?.classList.remove('is-visible', 'is-paused', 'is-working');
+      return;
+    }
+    if (!ensureHud()) return;
+    const result = pauseError ? 'error' : (isPaused || pausePending) ? '' : outcome;
+    const working = !isPaused && !result && (activeOps > 0 || displayTimer !== null);
+    for (const el of [frameEl, pillEl]) {
+      el.classList.toggle('is-visible', true);
+      el.classList.toggle('is-paused', isPaused);
+      el.classList.toggle('is-working', working);
+      if (el.getAttribute('data-outcome') !== result) el.setAttribute('data-outcome', result);
+    }
+    if (labelEl.textContent !== label) labelEl.textContent = label;
+    const buttonText = isPaused ? '恢复 AI' : '暂停 AI';
+    if (toggleBtn.textContent !== buttonText) toggleBtn.textContent = buttonText;
+    if (toggleBtn.getAttribute('aria-disabled') !== String(pausePending)) {
+      toggleBtn.setAttribute('aria-disabled', String(pausePending));
+    }
+  }
+
+  function scheduleFadeOut() {
+    clearHideTimer();
+    if (isPaused || activeOps > 0 || displayTimer !== null || !activity) return;
+    hideTimer = setTimeout(() => {
+      hideTimer = null;
+      if (shadow?.activeElement === toggleBtn) return; // blur schedules another fade
+      activity = outcome = '';
+      renderHud();
+    }, needsAttention(outcome) ? 5000 : FADE_OUT_MS);
+  }
+
+  function hideSpotlight() {
+    clearTimeout(spotlightTimer);
+    spotlightTimer = null;
+    spotlightEl?.classList.remove('is-visible');
+  }
+
+  function avoidHud(bounds) {
+    if (!bounds || !pillEl?.classList.contains('is-visible')) return;
+    const { x, y, width, height } = bounds;
+    const rect = pillEl.getBoundingClientRect();
+    if (x >= rect.right || x + width <= rect.left || y >= rect.bottom || y + height <= rect.top) return;
+    pillEl.classList.toggle('is-bottom', y + height / 2 < window.innerHeight / 2);
+  }
+
+  function showSpotlight(bounds) {
+    if (hudDisabled || isPaused || !bounds) return;
+    const { x, y, width: w, height: h } = bounds;
+    if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return;
+    if (!ensureHud()) return;
+    avoidHud(bounds);
+    clearTimeout(spotlightTimer);
+    const pad = 4;
+    const box = {
+      left: `${Math.max(0, Math.round(x - pad))}px`, top: `${Math.max(0, Math.round(y - pad))}px`,
+      width: `${Math.round(w + pad * 2)}px`, height: `${Math.round(h + pad * 2)}px`,
+    };
+    if (Object.keys(box).some(key => spotlightEl.style[key] !== box[key])) {
+      Object.assign(spotlightEl.style, box);
+      spotlightEl.classList.toggle('is-alt');
+    }
+    spotlightEl.classList.toggle('is-visible', true);
+
+    spotlightTimer = setTimeout(() => {
+      spotlightTimer = null;
+      spotlightEl?.classList.remove('is-visible');
+    }, SPOTLIGHT_MS);
+  }
+
+  function applyPause(paused) {
+    // A pushed state supersedes any slow initial read or button response.
+    pauseVersion++;
+    pausePending = false;
+    pauseError = '';
+    isPaused = paused;
+    if (paused) {
+      hideSpotlight();
+      resetActivity();
+    }
+    renderHud();
+  }
+
+  async function syncPause(next) {
+    const version = ++pauseVersion;
+    const writing = typeof next === 'boolean';
+    if (writing) {
+      pausePending = true;
+      pauseError = '';
+      renderHud();
+    }
+    try {
+      const response = await chrome.runtime.sendMessage(writing
+        ? { cmd: 'hud_pause_set', paused: next } : { cmd: 'hud_pause_get' });
+      if (version !== pauseVersion) return;
+      const paused = response?.data?.paused;
+      if (!response?.ok || typeof paused !== 'boolean' || (writing && paused !== next)) {
+        throw new Error('Unconfirmed pause state');
+      }
+      applyPause(paused);
+    } catch (_) {
+      if (version !== pauseVersion) return;
+      pausePending = false;
+      if (writing || isPaused) pauseError = '接管状态未确认，请在扩展弹窗核对';
+      renderHud();
+    }
+  }
+
+  function needsAttention(result) {
+    return result === 'error' || result === 'unverified';
+  }
+
+  function resetActivity() {
+    clearTimeout(displayTimer);
+    displayTimer = null;
+    clearHideTimer();
+    holdUntil = 0;
+    busyAlert = false;
+    latestSuccess = outcome = '';
+    activity = activeOps ? 'AI 正在操作此页面…' : '';
+  }
+
+  // Coalesce only the presentation. The real count and target preview never wait.
+  function displayActivity(label, result = '') {
+    const urgent = needsAttention(result);
+    const delay = urgent || !activity ? 0 : Math.max(holdUntil - performance.now(), activeOps ? 0 : QUIET_MS);
+    function commit() {
+      displayTimer = null;
+      if (label !== activity || result !== outcome || urgent) holdUntil = performance.now() + LABEL_HOLD_MS;
+      activity = label;
+      outcome = result;
+      busyAlert = urgent && activeOps > 0;
+      renderHud();
+      scheduleFadeOut();
+    }
+    if (!delay) return commit();
+    displayTimer = setTimeout(commit, delay);
+    renderHud();
+  }
+
+  function handleActivity(msg) {
+    const starting = msg.phase === 'start';
+    const continuing = activeOps > 0 || displayTimer !== null;
+    // A new document can receive an end without its start. Prefer the tab's authoritative count.
+    activeOps = Number.isSafeInteger(msg.activeCount) && msg.activeCount >= 0
+      ? msg.activeCount : Math.max(0, activeOps + (starting ? 1 : -1));
+    if (isPaused) return resetActivity();
+    clearHideTimer();
+    clearTimeout(displayTimer);
+    displayTimer = null;
+    if (!starting && needsAttention(msg.outcome)) {
+      hideSpotlight();
+      return displayActivity(msg.label || RESULTS[msg.outcome], msg.outcome);
+    }
+    // Only a fresh operation after the reading window can supersede an alert.
+    if (needsAttention(outcome) && (!starting || continuing || performance.now() < holdUntil)) {
+      if (!activeOps) busyAlert = false;
+      renderHud();
+      scheduleFadeOut();
+      return;
+    }
+    if (!continuing) latestSuccess = '';
+    if (!starting && msg.outcome === 'success') latestSuccess = msg.label || RESULTS.success;
+    if (activeOps) {
+      return displayActivity(continuing ? 'AI 正在连续操作…' : msg.label || 'AI 正在操作此页面…');
+    }
+    if (msg.bounds) showSpotlight(msg.bounds);
+    displayActivity(latestSuccess || msg.label || '本次操作已结束', latestSuccess ? 'success' : '');
+  }
+
+  function setDisabled(disabled) {
+    hudDisabled = Boolean(disabled);
+    if (hudDisabled) hideSpotlight();
+    renderHud();
+  }
+
+  function loadState() {
+    syncPause();
+    const version = ++preferenceVersion;
+    chrome.storage.local.get(['hudDisabled'], stored => {
+      if (version === preferenceVersion) setDisabled(stored?.hudDisabled);
     });
-    (document.body||document.documentElement).appendChild(d);
-    badgeEl=d;
   }
 
-  function hideBadge(){
-    if(badgeEl){badgeEl.remove();badgeEl=null;}
-  }
-
-  let state={}, ready=false;
-  function renderBadge(){
-    if(state.badgeHidden)hideBadge();
-    else createBadge(state.badgePosition);
-  }
-
-  chrome.storage.onChanged.addListener((changes,area)=>{
-    if(area!=='local')return;
-    if(changes.badgePosition)state.badgePosition=changes.badgePosition.newValue;
-    if(changes.badgeHidden){
-      state.badgeHidden=changes.badgeHidden.newValue;
-      if(ready)renderBadge();
-    }
+  // Only extension code in this isolated world can preview targets before writing.
+  globalThis.__cdpBridgeAvoidHud = avoidHud;
+  globalThis.__cdpBridgeSpotlight = showSpotlight;
+  chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg?.type !== 'cdp_bridge_hud') return;
+    if (msg.phase === 'start' || msg.phase === 'end') handleActivity(msg);
+    else if (msg.phase === 'spotlight') {
+      showSpotlight(msg.bounds);
+      reply?.({ ok: true });
+    } else if (!msg.phase && typeof msg.paused === 'boolean') applyPause(msg.paused);
   });
-  chrome.storage.local.get(['badgePosition','badgeHidden'],stored=>{
-    // Changes delivered while the initial read was pending take precedence.
-    state={...stored,...state};
-    ready=true;
-    renderBadge();
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes.hudDisabled) return;
+    preferenceVersion++;
+    setDisabled(changes.hudDisabled.newValue);
   });
-})();
-
-new MutationObserver(muts => {
-  for (const m of muts) for (const n of m.addedNodes) {
-    if (n.id === TID || (n.querySelector && n.querySelector('#' + TID))) {
-      const el = n.id === TID ? n : n.querySelector('#' + TID);
-      handle(el);
-    }
-  }
-}).observe(document.documentElement, { childList: true, subtree: true });
-
-async function handle(el) {
-  try {
-    const text = el.textContent.trim();
-    if (!text) { el.textContent = JSON.stringify({ ok: false, error: 'empty request' }); return; }
-    const req = JSON.parse(text);
-    const cmd = req.cmd;
-    let resp;
-    if (cmd === 'cdp') {
-      resp = await chrome.runtime.sendMessage({ cmd: 'cdp', method: req.method, params: req.params || {}, tabId: req.tabId });
-    } else if (cmd === 'batch') {
-      resp = await chrome.runtime.sendMessage({ cmd: 'batch', commands: req.commands, tabId: req.tabId });
-    } else if (cmd === 'tabs') {
-      resp = await chrome.runtime.sendMessage({ cmd: 'tabs', method: req.method, tabId: req.tabId });
-    } else {
-      resp = { ok: false, error: 'unknown cmd: ' + cmd };
-    }
-    el.textContent = JSON.stringify(resp);
-  } catch (e) {
-    el.textContent = JSON.stringify({ ok: false, error: e.message });
-  }
-}
+  window.addEventListener('pagehide', event => {
+    if (event.isTrusted) setTabMarker(false);
+  });
+  window.addEventListener('pageshow', event => {
+    if (!event.isTrusted || !event.persisted) return;
+    // The frozen document may have missed end / takeover notifications in the back-forward cache.
+    activeOps = 0;
+    resetActivity();
+    pausePending = false;
+    hideSpotlight();
+    renderHud();
+    loadState();
+  });
+  if (!document.documentElement) document.addEventListener('DOMContentLoaded', renderHud, { once: true });
+  loadState();
 })();

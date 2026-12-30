@@ -1,146 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
-
-const source = fs.readFileSync(new URL('../src/cdp_bridge/tmwd_cdp_bridge/semantic.js', import.meta.url), 'utf8');
-
-class FakeElement {
-  constructor(tagName = 'button', options = {}) {
-    this.tagName = tagName.toUpperCase();
-    this.type = options.type || '';
-    this.id = options.id || '';
-    this.textContent = options.text || '';
-    this.innerText = options.text || '';
-    this.value = options.value || '';
-    this.maxLength = options.maxLength ?? -1;
-    this.attributes = new Map(Object.entries(options.attributes || {}));
-    this.style = { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', ...(options.style || {}) };
-    this.rect = { x: 0, y: 10, width: 100, height: 20, ...(options.rect || {}) };
-    this.parentElement = options.parent || null;
-    this.ownerDocument = options.document || null;
-    this.isConnected = options.isConnected !== false;
-    this.disabled = Boolean(options.disabled);
-    this.readOnly = Boolean(options.readOnly);
-    this.isContentEditable = Boolean(options.contentEditable);
-    this.labels = [];
-    this.children = [];
-    this.events = [];
-    this.onScroll = options.onScroll || null;
-    this.onKeydown = options.onKeydown || null;
-    this.onKeypress = options.onKeypress || null;
-    this.onClick = options.onClick || null;
-    this.requestSubmitCount = 0;
-  }
-  getAttribute(name) { return this.attributes.has(name) ? String(this.attributes.get(name)) : null; }
-  hasAttribute(name) { return this.attributes.has(name); }
-  matches(selector) {
-    if (selector === ':disabled') return Boolean(this.disabled || this.closest('fieldset[disabled]'));
-    return false;
-  }
-  getRootNode() { return this.ownerDocument || { host: null }; }
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-  closest(selector) {
-    let current = this.parentElement;
-    while (current) {
-      if (selector.includes('form') && current.tagName === 'FORM') return current;
-      if (selector.includes('fieldset[disabled]') && current.tagName === 'FIELDSET' && current.hasAttribute('disabled')) return current;
-      if (selector.includes('.el-') && current.hasAttribute('data-wrapper')) return current;
-      if (selector.includes('#ljq-ind') && current.id === 'ljq-ind') return current;
-      if (selector.includes('[hidden]') && current.hasAttribute('hidden')) return current;
-      if (selector.includes('[inert]') && current.hasAttribute('inert')) return current;
-      if (selector.includes('aria-hidden') && current.getAttribute('aria-hidden') === 'true') return current;
-      current = current.parentElement;
-    }
-    return null;
-  }
-  getBoundingClientRect() { return { ...this.rect, left: this.rect.x, top: this.rect.y, bottom: this.rect.y + this.rect.height, right: this.rect.x + this.rect.width }; }
-  scrollIntoView() { if (this.onScroll) this.onScroll(this); }
-  focus() { this.focused = true; }
-  dispatchEvent(event) {
-    this.events.push(event);
-    if (event.type === 'keydown' && this.onKeydown) this.onKeydown(event);
-    if (event.type === 'keypress' && this.onKeypress) this.onKeypress(event);
-    if (event.type === 'click' && this.onClick) this.onClick(event);
-    if (event.bubbles && this.parentElement) this.parentElement.dispatchEvent(event);
-    return true;
-  }
-  click() { this.dispatchEvent({ type: 'click', bubbles: true }); }
-}
-class FakeInput extends FakeElement {}
-class FakeTextArea extends FakeElement {}
-class FakeOption extends FakeElement {
-  constructor(options = {}) {
-    super('option', { text: options.text, value: options.value, disabled: options.disabled, parent: options.parent });
-    this.label = options.label || '';
-  }
-}
-class FakeSelect extends FakeElement {
-  constructor(options = {}) {
-    super('select', options);
-    this.multiple = Boolean(options.multiple);
-    this.options = (options.options || []).map(entry => {
-      const option = entry instanceof FakeOption ? entry : new FakeOption(entry);
-      if (!option.parentElement) option.parentElement = this;
-      return option;
-    });
-    const selectedIndex = this.options.findIndex(option => option.value === this.value);
-    this._selectedIndex = selectedIndex >= 0 ? selectedIndex : (this.options.length ? 0 : -1);
-    if (selectedIndex < 0 && this._selectedIndex >= 0) this.value = this.options[this._selectedIndex].value;
-  }
-  get selectedIndex() { return this._selectedIndex; }
-  set selectedIndex(index) {
-    const option = this.options[index];
-    if (option) {
-      this._selectedIndex = index;
-      this.value = option.value;
-    }
-  }
-}
-class FakeForm extends FakeElement {
-  constructor(options = {}) { super('form', options); this.requestSubmitCount = 0; }
-  requestSubmit() { this.requestSubmitCount += 1; }
-}
-class FakeDocument {
-  constructor(controls) {
-    this.controls = controls; this.title = 'Test';
-    this.body = { innerText: 'Test page', querySelectorAll: () => [] };
-    for (const control of controls) control.ownerDocument = this;
-  }
-  querySelectorAll(selector) {
-    if (selector.includes('button') || selector.includes('input') || selector.includes('[role=') || selector.includes('[onclick]')) return this.controls;
-    return [];
-  }
-  getElementById() { return null; }
-}
-
-function EventCtor(type, options = {}) {
-  return { type, ...options, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
-}
-function createOperation(controls, overrides = {}) {
-  const document = new FakeDocument(controls);
-  const context = {
-    document, location: { href: 'https://example.test/' }, innerHeight: 100, innerWidth: 100,
-    setTimeout, clearTimeout, console,
-    crypto: { getRandomValues(bytes) { bytes.fill(7); return bytes; } },
-    addEventListener() {}, getComputedStyle(element) { return element.style; },
-    HTMLInputElement: FakeInput, HTMLTextAreaElement: FakeTextArea,
-    PointerEvent: EventCtor, MouseEvent: EventCtor, KeyboardEvent: EventCtor, InputEvent: EventCtor, Event: EventCtor,
-    ...overrides
-  };
-  context.globalThis = context;
-  context.window = context;
-  vm.createContext(context);
-  new vm.Script(`${source}
-this.semanticPageOperation = semanticPageOperation;`).runInContext(context);
-  return { context, run: request => context.semanticPageOperation(request) };
-}
+import { FakeElement, FakeInput, FakeTextArea, FakeSelect, FakeForm, createOperation } from './semantic-fixture.js';
 
 async function observeAndAct(control, action, value) {
   const { run } = createOperation([control]);
   const observed = await run({ method: 'observe', limit: 10 });
-  const result = await run({ method: 'act', page_revision: observed.page_revision, ref: 'e1', action, value }); return { run, observed, result };
+  const request = { native: true, page_revision: observed.page_revision, ref: 'e1', action, value };
+  const prepared = await run({ ...request, method: 'act' });
+  const result = prepared.status === 'success' && !prepared._native
+    ? await run({ ...request, method: 'finalize' }) : prepared;
+  return { run, observed, result, request };
 }
 
 test('does not expose controls under a transparent ancestor', async () => {
@@ -273,32 +142,37 @@ test('keeps first legend controls enabled in a disabled fieldset', async () => {
   assert.equal(result.status, 'success');
 });
 
-test('does not submit a form when Enter was prevented', async () => {
-  const form = new FakeForm();
-  const input = new FakeInput('input', { type: 'text', parent: form, onKeydown: event => event.preventDefault() });
-  const { result } = await observeAndAct(input, 'press', 'Enter');
-  assert.equal(result.status, 'success');
-  assert.equal(form.requestSubmitCount, 0);
-  assert.equal(input.events.find(event => event.type === 'keydown').composed, true);
-  assert.equal(input.events.some(event => event.type === 'keypress'), false);
+async function enterWithBrowserDefault(field, cancelAt) {
+  const { result, request, run } = await observeAndAct(field, 'press', 'Enter');
+  assert.equal(result._native.key, 'Enter');
+  assert.equal(field.focused, true);
+  const check = await run({ ...request, method: 'revalidate' });
+  assert.equal(check.status, 'success');
+  assert.equal(field.events.length, 0);
+  // Deliver the browser's key sequence only after preparation; no page fallback may submit.
+  field.onEvent = event => { if (event.type === cancelAt) event.preventDefault(); };
+  for (const type of ['keydown', 'keypress']) {
+    const event = { type, key: check._native.key, composed: true, preventDefault() { this.defaultPrevented = true; } };
+    field.dispatchEvent(event);
+    if (event.defaultPrevented) break;
+  }
+  assert.equal((await run({ ...request, method: 'finalize' })).status, 'success');
+  assert.equal(field.parentElement.requestSubmitCount, 0);
+}
+
+test('Enter does not submit a form when the browser delivers a canceled keydown', async () => {
+  const input = new FakeInput('input', { type: 'text', parent: new FakeForm() });
+  await enterWithBrowserDefault(input, 'keydown');
+  assert.deepEqual(input.events.map(event => event.type), ['keydown']);
+  assert.equal(input.events[0].defaultPrevented, true);
 });
 
-test('does not submit textarea Enter or canceled keypress', async () => {
-  const textareaForm = new FakeForm();
-  const textarea = new FakeTextArea('textarea', { parent: textareaForm });
-  const textareaRun = createOperation([textarea]);
-  const textareaObserved = await textareaRun.run({ method: 'observe', limit: 10 });
-  const textareaResult = await textareaRun.run({ method: 'act', page_revision: textareaObserved.page_revision, ref: 'e1', action: 'press', value: 'Enter' });
-  assert.equal(textareaResult.status, 'success');
-  assert.equal(textareaForm.requestSubmitCount, 0);
-
-  const inputForm = new FakeForm();
-  const input = new FakeInput('input', { type: 'text', parent: inputForm, onKeypress: event => event.preventDefault() });
-  const inputRun = createOperation([input]);
-  const inputObserved = await inputRun.run({ method: 'observe', limit: 10 });
-  const inputResult = await inputRun.run({ method: 'act', page_revision: inputObserved.page_revision, ref: 'e1', action: 'press', value: 'Enter' });
-  assert.equal(inputResult.status, 'success');
-  assert.equal(inputForm.requestSubmitCount, 0);
+test('does not submit textarea Enter or a canceled keypress', async () => {
+  await enterWithBrowserDefault(new FakeTextArea('textarea', { parent: new FakeForm() }));
+  const input = new FakeInput('input', { type: 'text', parent: new FakeForm() });
+  await enterWithBrowserDefault(input, 'keypress');
+  assert.deepEqual(input.events.map(event => event.type), ['keydown', 'keypress']);
+  assert.equal(input.events[1].defaultPrevented, true);
 });
 
 test('keeps only eight semantic revisions', async () => {
@@ -313,8 +187,15 @@ test('does not duplicate select wrapper clicks', async () => {
   let wrapperClicks = 0;
   const wrapper = new FakeElement('div', { attributes: { 'data-wrapper': '' }, onClick: () => { wrapperClicks += 1; } });
   const input = new FakeInput('input', { type: 'text', parent: wrapper });
-  const { result } = await observeAndAct(input, 'click');
+  const { result, run, request } = await observeAndAct(input, 'click');
   assert.equal(result.status, 'success');
+  assert.equal(wrapperClicks, 0);
+  assert.equal(input.focused, undefined);
+  assert.equal(result._native.x, 50);
+  assert.equal((await run({ ...request, method: 'revalidate' })).status, 'success');
+  input.ownerDocument.emit('click', input, { isTrusted: true, button: 0 });
+  input.click(); // One browser dispatch must be enough.
+  assert.equal((await run({ ...request, method: 'finalize' })).status, 'success');
   assert.equal(wrapperClicks, 1);
 });
 
@@ -324,8 +205,8 @@ test('recomputes pointer coordinates after scrolling an observed target', async 
   const observed = await run({ method: 'observe', limit: 10 });
   const result = await run({ method: 'act', page_revision: observed.page_revision, ref: 'e1', action: 'click' });
   assert.equal(result.status, 'success');
-  const down = button.events.find(event => event.type === 'mousedown');
-  assert.equal(down.clientY, 20);
+  assert.equal(result._native.y, 20);
+  assert.equal(button.events.length, 0);
 });
 
 test('rejects an observed target after it is disconnected', async () => {
@@ -356,7 +237,9 @@ test('fills a select by option value and keeps the revision usable', async () =>
   assert.equal(result.target_after.value, 'sh');
   assert.equal(result.requires_observe, false);
 
-  const again = await run({ method: 'act', page_revision: observed.page_revision, ref: 'e1', action: 'fill', value: 'gz' });
+  const next = { page_revision: observed.page_revision, ref: 'e1', action: 'fill', value: 'gz' };
+  assert.equal((await run({ ...next, method: 'act' })).status, 'success');
+  const again = await run({ ...next, method: 'finalize' });
   assert.equal(again.status, 'success');
   assert.equal(select.value, 'gz');
   assert.equal(select.selectedIndex, 2);

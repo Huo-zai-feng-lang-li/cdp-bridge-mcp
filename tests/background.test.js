@@ -23,7 +23,7 @@ function harness(options = {}) {
   };
   const tabs = options.tabs || [
     { id: 1, url: 'https://one.test', title: 'one', active: true, windowId: 10 },
-    { id: 2, url: 'https://two.test', title: 'two', active: false, windowId: 10 }
+    { id: 2, url: 'https://two.test', title: 'two', active: true, windowId: 11 }
   ];
   const runtime = { onInstalled: hook(), onMessage: hook(), onStartup: hook(), reload() {}, getURL: (p = '') => 'chrome-extension://test-ext/' + p };
   const chrome = {
@@ -63,6 +63,7 @@ function harness(options = {}) {
       detach: async target => {
         calls.detach.push(target);
         if (options.detachError) throw new Error(options.detachError);
+        if (options.detach) return options.detach(target, calls);
       },
       sendCommand: async (target, method, params) => {
         calls.send.push({ target, method, params });
@@ -87,7 +88,14 @@ function harness(options = {}) {
   }
   const realSetTimeout = globalThis.setTimeout;
   const context = {
-    chrome, WebSocket: FakeWebSocket, importScripts() {}, semanticPageOperation() {},
+    chrome, WebSocket: FakeWebSocket, semanticPageOperation() {},
+    importScripts(...names) {
+      for (const name of names) {
+        if (!['native-input.js', 'semantic-dispatch.js'].includes(name)) continue;
+        const script = fs.readFileSync(new URL('../src/cdp_bridge/tmwd_cdp_bridge/' + name, import.meta.url), 'utf8');
+        vm.runInContext(script, context, { filename: name });
+      }
+    },
     console: { log() {}, warn() {}, error() {} }, JSON, Promise, Map, Set, Math, Number, String,
     AbortController, fetch: async () => ({}),
     setTimeout(fn, ms, ...args) {
@@ -101,7 +109,7 @@ function harness(options = {}) {
 }
 
 test('captureScreenshot targets the requested tab and preserves PNG params', async () => {
-  const h = harness({ sendResult: () => ({ data: 'png-data' }) });
+  const h = harness({ tabs: [{ id: 2, active: false }], sendResult: () => ({ data: 'png-data' }) });
   const result = await h.context.handleCDP({
     tabId: 2, method: 'Page.captureScreenshot', params: { format: 'png', quality: 42 }
   }, {});
@@ -113,14 +121,26 @@ test('captureScreenshot targets the requested tab and preserves PNG params', asy
   assert.deepEqual(h.calls.send[0].params, { format: 'png', quality: 42 });
 });
 
+const testBounds = { x: 10, y: 20, width: 80, height: 30 };
+const click = { cmd: 'semantic', method: 'act', action: 'click', wait_ms: 0, tabId: 2, page_revision: 'rev', ref: 'e1' };
+function semanticReply(details) {
+  if (details.world === 'MAIN') return [{ result: [] }];
+  const { method, action, value } = details.args[0];
+  const summary = { url: 'https://two.test', title: 'two', lines: ['before'] };
+  const target = { bounds: testBounds };
+  const native = action === 'press' ? { key: value || 'Enter' } : { x: 50, y: 35 };
+  const result = { status: 'success' };
+  if (method === 'act') Object.assign(result, { action, _before_summary: summary, target_before: target });
+  if (['act', 'revalidate'].includes(method) && ['click', 'hover', 'press'].includes(action)) result._native = native;
+  if (method === 'finalize') Object.assign(result, summary, { target_after: target, requires_observe: false });
+  return [{ result, documentId: 'doc-1' }];
+}
+
 test('semantic act with wait_ms=0 does not add a minimum delay', async () => {
-  const h = harness({
-    executeResult: async (details, calls) => calls.execute.length === 1
-      ? [{ result: { status: 'success', _before_summary: { url: 'https://before', title: 'before', lines: [] } } }]
-      : [{ result: { status: 'success', url: 'https://after', title: 'after', lines: [] } }]
-  });
-  const result = await h.context.handleSemantic({ tabId: 2, method: 'act', action: 'click', wait_ms: 0 }, {});
+  const h = harness({ executeResult: semanticReply });
+  const result = await h.context.handleSemantic(click, {});
   assert.equal(result.ok, true);
+  assert.equal(result.data.status, 'success');
   assert.equal(h.calls.timers.includes(50), false);
   assert.equal(h.calls.timers.includes(0), true);
 });
@@ -358,11 +378,31 @@ test('only extension-created about:blank tabs enter the session list', async () 
   assert.equal(removed.data.some(tab => tab.id === created.data.id), false);
 });
 
+test('tabs, batch and ext_ready strip one exact spinner marker and ignore lookalikes', async () => {
+  const cases = [...'⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'].map(f => [`[${f} AI 操作中]  page`, ' page']);
+  cases.push(
+    ['[⠋ AI 操作中]', ''], ['[⠋ AI 操作中] [AI 操作中] site', '[AI 操作中] site'],
+    ['[⠋ AI 操作中]site', '[⠋ AI 操作中]site'], ['[⠿ AI 操作中] site', '[⠿ AI 操作中] site'],
+    ['[⠙ AI 暂停] site', '[⠙ AI 暂停] site'], [' [⠋ AI 操作中] site', ' [⠋ AI 操作中] site'],
+  );
+  const tabs = cases.map(([title], i) => ({ id: i + 1, url: 'https://one.test/', title }));
+  const h = harness({ tabs });
+  const list = await h.context.handleExtMessage({ cmd: 'tabs' }, {});
+  const batch = await h.context.handleBatch({ commands: [{ cmd: 'tabs' }] }, {});
+  const socket = h.sockets[0];
+  socket.readyState = 1;
+  await socket.onopen();
+  const ready = socket.sent.map(item => JSON.parse(item)).find(item => item.type === 'ext_ready');
+  for (const items of [list.data, batch.results[0].data, ready.tabs]) {
+    assert.deepEqual(Array.from(items, t => t.title), cases.map(([, title]) => title));
+  }
+});
+
 test('tabs create over WS emits tabs_update with pendingUrl before create result', async () => {
-  const myTabs = [{ id: 1, url: 'https://one.test/', title: 'one', active: true, windowId: 10 }];
+  const myTabs = [{ id: 1, url: 'https://one.test/', title: 'one [AI 暂停] page', active: true, windowId: 10 }];
   const h = harness({ tabs: myTabs });
   h.chrome.tabs.create = async opts => {
-    const tab = { id: 77, url: '', pendingUrl: opts.url || 'chrome-extension://test-ext/blank.html', title: '', active: true, windowId: 10 };
+    const tab = { id: 77, url: '', pendingUrl: opts.url || 'chrome-extension://test-ext/blank.html', title: '[⠹ AI 操作中] [AI 暂停] page', active: true, windowId: 10 };
     myTabs.push(tab);
     return tab;
   };
@@ -375,8 +415,13 @@ test('tabs create over WS emits tabs_update with pendingUrl before create result
   const resultIdx = frames.findIndex(f => f.type === 'result' && f.id === 'req-1');
   assert.ok(updateIdx >= 0, 'tabs_update with new pendingUrl tab sent');
   assert.ok(resultIdx > updateIdx, 'result sent after tabs_update');
-  const upd = frames[updateIdx];
-  assert.equal(upd.tabs.find(t => t.id === 77).url, 'https://brand-new.test/');
+  assert.equal(frames[updateIdx].tabs.find(t => t.id === 77).url, 'https://brand-new.test/');
+  assert.deepEqual(frames[updateIdx].tabs.map(t => t.title), ['one [AI 暂停] page', '[AI 暂停] page']);
+  assert.equal(frames[resultIdx].result.title, '[AI 暂停] page');
+  myTabs[0].title = '[AI 操作中]'; myTabs[1].title = '[AI 暂停]  page';
+  const list = (await h.context.handleExtMessage({ cmd: 'tabs' }, {})).data;
+  assert.deepEqual(Array.from(list, t => t.title), ['', ' page']);
+  assert.equal((await h.context.handleBatch({ commands: [{ cmd: 'tabs' }] }, {})).results[0].data[1].title, ' page');
 });
 
 test('default create uses loopback master /blank page that is scriptable', async () => {
@@ -498,14 +543,12 @@ test('handleSemantic act attaches MAIN-world recent console_errors (including co
           { type: 'error', message: 'Uncaught Error: main-throw-ok', timestamp: now - 100 }
         ] }];
       }
-      if (calls.execute.filter(c => c.world !== 'MAIN').length === 1) {
-        return [{ result: { status: 'success', _before_summary: { url: 'https://a.test/', title: 'a', lines: [] } } }];
-      }
-      return [{ result: { status: 'success', url: 'https://a.test/', title: 'a', lines: [] } }];
+      return semanticReply(details);
     }
   });
-  const res = await h.context.handleSemantic({ tabId: 2, method: 'act', action: 'click', wait_ms: 0 }, {});
+  const res = await h.context.handleSemantic(click, {});
   assert.equal(res.ok, true);
+  assert.equal(res.data.status, 'success');
   assert.deepEqual(Array.from(res.data.console_errors), ['main-console-error-ok', 'Uncaught Error: main-throw-ok']);
 });
 
@@ -539,4 +582,185 @@ test('disable_dialogs captures console.error, keeps console passthrough, tracks 
   assert.equal(fakeWindow.__cdp_bridge_console_total, 61);
   assert.equal(logs[0].type, 'console.error');
   assert.equal(logs[0].message, 'e-10');
+});
+
+test('hud notifications emit on semantic act with bounds and pause blocks tab writes until resumed', async () => {
+  const sendCalls = [];
+  const h = harness({ executeResult: semanticReply });
+  h.chrome.tabs.sendMessage = async (tabId, msg) => { sendCalls.push({ tabId, msg }); };
+
+  const actOk = await h.context.handleSemantic(click, {});
+  assert.equal(actOk.ok, true);
+  assert.equal(actOk.data.status, 'success');
+  assert.equal(sendCalls[0].tabId, 2);
+  assert.deepEqual(sendCalls.map(c => c.msg.phase), ['start', 'spotlight', 'end']);
+  assert.deepEqual({ ...sendCalls[1].msg.bounds }, testBounds);
+  assert.deepEqual({ ...sendCalls[2].msg.bounds }, testBounds);
+  assert.equal(sendCalls[2].msg.outcome, 'success');
+
+  const pauseRes = await h.context.handleExtMessage({ cmd: 'hud_pause_set', paused: true }, { tab: { id: 2 } });
+  assert.equal(pauseRes.ok, true);
+  assert.equal(pauseRes.data.paused, true);
+
+  const blockedAct = await h.context.handleSemantic({ tabId: 2, method: 'act', action: 'click' }, {});
+  assert.equal(blockedAct.ok, false);
+  assert.match(blockedAct.error, /paused by user/i);
+
+  for (const method of ['navigate', 'close', 'remove', 'switch']) {
+    const blocked = await h.context.handleExtMessage({ cmd: 'tabs', method, tabId: 2 }, {});
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error, /paused by user/i);
+  }
+  const remote = await h.context.handleExtMessage({ cmd: 'hud_pause_set', tabId: 2, paused: false }, {});
+  assert.equal(remote.ok, false, 'a plain bridge message cannot end human takeover');
+  const observe = { cmd: 'semantic', method: 'observe', tabId: 2 };
+  assert.equal((await h.context.handleSemantic(observe, {})).ok, true);
+  assert.equal((await h.context.handleBatch({ commands: [observe] }, {})).results[0].ok, true);
+  assert.equal((await h.context.handleBatch({ commands: [click] }, {})).ok, false);
+  assert.equal(h.calls.tabsUpdate.length + h.calls.windowsUpdate.length, 0);
+
+  // Other tabs remain unaffected
+  const otherAct = await h.context.handleSemantic({ ...click, tabId: 1 }, {});
+  assert.equal(otherAct.data.status, 'success');
+
+  // Closing the paused tab clears its pause entry
+  h.chrome.tabs.onRemoved.listener(2);
+  const afterClose = await h.context.handleExtMessage({ cmd: 'hud_pause_get', tabId: 2 }, {});
+  assert.equal(afterClose.data.paused, false);
+});
+
+test('mixed CDP and semantic batch owns each debugger once and cannot interleave a pending act', async () => {
+  const trace = [];
+  const h = harness({
+    attach: async () => trace.push('attach'),
+    detach: async () => trace.push('detach'),
+    sendResult: async (target, method, params) => trace.push(params.type || method),
+    executeResult: details => {
+      if (details.world !== 'MAIN') trace.push(details.args[0].method);
+      return semanticReply(details);
+    }
+  });
+  const command = { cmd: 'cdp', method: 'DOM.getDocument' };
+  const [batch, act] = await Promise.all([
+    h.context.handleBatch({ tabId: 2, commands: [{ ...command }, { ...click }, { ...command }] }, {}),
+    h.context.handleSemantic({ ...click, action: 'hover' }, {})
+  ]);
+  assert.equal(batch.results[1].data.status, 'success');
+  assert.equal(act.data.status, 'success');
+  assert.deepEqual(trace, [
+    'attach', 'DOM.getDocument', 'detach', 'act', 'attach', 'mouseMoved', 'revalidate',
+    'mousePressed', 'mouseReleased', 'detach', 'finalize', 'attach', 'DOM.getDocument', 'detach',
+    'act', 'attach', 'revalidate', 'mouseMoved', 'detach', 'finalize'
+  ]);
+});
+
+test('human takeover between down and up still releases, stops later batch writes and queued requests', async () => {
+  const h = harness({
+    executeResult: semanticReply,
+    sendResult: async (target, method, params) => {
+      if (params.type === 'mousePressed') {
+        await h.context.handleExtMessage({ cmd: 'hud_pause_set', paused: true }, { tab: { id: 2 } });
+      }
+    }
+  });
+  const cdp = { cmd: 'cdp', method: 'DOM.getDocument', tabId: 2 };
+  const [batch, pending, queued] = await Promise.all([
+    h.context.handleBatch({ tabId: 2, commands: [click, cdp, { cmd: 'js' }, click] }, {}),
+    h.context.handleSemantic(click, {}), h.context.handleCDP(cdp, {})
+  ]);
+  assert.equal(batch.results[0].data.status, 'success');
+  for (const res of [...batch.results.slice(1), pending, queued]) assert.match(res.error, /paused by user/i);
+  assert.deepEqual(h.calls.send.map(c => c.params.type), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+  assert.equal(h.calls.detach.length, 1);
+  assert.equal(h.calls.execute.filter(c => c.args?.[0]?.method === 'act').length, 1);
+});
+
+test('badge counts tabs, not nested calls, and popup pause never activates a tab', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness();
+  const badges = [], counts = [];
+  h.chrome.action = { setBadgeText: async badge => { badges.push({ ...badge }); } };
+  h.chrome.tabs.sendMessage = async (tabId, msg) => counts.push(msg.activeCount);
+  for (const id of [1, 1, 2]) h.context.notifyTabHud(id, { phase: 'start' });
+  for (const id of [1, 1]) h.context.notifyTabHud(id, { phase: 'end' });
+  assert.deepEqual(counts, [1, 2, 1, 1, 0]);
+  h.chrome.runtime.id = 'test-ext';
+  const popup = { id: 'test-ext' };
+  const setPaused = paused => h.context.handleExtMessage({ cmd: 'hud_pause_set', tabId: 1, paused }, popup);
+  assert.equal((await setPaused(true)).ok, true);
+  h.chrome.tabs.onRemoved.listener(2);
+  t.mock.timers.tick(1500);
+  assert.equal((await setPaused(false)).ok, true);
+  assert.deepEqual(badges.map(b => b.text), ['1', '2', '2Ⅱ', '1Ⅱ', 'Ⅱ', '']);
+  assert.equal(badges.some(b => 'tabId' in b), false);
+  assert.equal(h.calls.tabsUpdate.length + h.calls.windowsUpdate.length, 0);
+});
+
+test('badge coalesces rapid starts, cancels expiration and drops closed tabs immediately', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness(), badges = [];
+  h.chrome.action = { setBadgeText: ({ text }) => badges.push(text) };
+  const notify = (id, phase) => h.context.notifyTabHud(id, { phase });
+  for (let i = 0; i < 24; i++) {
+    notify(1, 'start');
+    notify(1, 'end');
+    t.mock.timers.tick(80);
+  }
+  assert.deepEqual(badges, ['1']);
+  notify(1, 'start');
+  t.mock.timers.tick(2000);
+  notify(1, 'end');
+  t.mock.timers.tick(1499);
+  assert.deepEqual(badges, ['1']);
+  t.mock.timers.tick(1);
+  assert.deepEqual(badges, ['1', '']);
+  notify(1, 'start');
+  notify(2, 'start');
+  notify(1, 'end');
+  h.chrome.tabs.onRemoved.listener(1);
+  h.chrome.tabs.onRemoved.listener(2);
+  notify(2, 'end');
+  t.mock.timers.tick(2000);
+  assert.deepEqual(badges.slice(2), ['1', '2', '1', '']);
+});
+
+test('both extension reload paths clear pending badge timers', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness(), badges = [];
+  h.chrome.action = { setBadgeText: ({ text }) => badges.push(text) };
+  h.chrome.runtime.reload = () => badges.push('reload');
+  for (const alarm of [false, true]) {
+    h.context.notifyTabHud(1, { phase: 'start' });
+    h.context.notifyTabHud(1, { phase: 'end' });
+    if (alarm) h.chrome.alarms.onAlarm.listener({ name: 'tmwd-self-reload' });
+    else await h.context.handleExtMessage({ cmd: 'reload' }, {});
+    t.mock.timers.tick(100);
+  }
+  t.mock.timers.tick(2000);
+  assert.deepEqual(badges, ['1', '', 'reload', '1', '', 'reload']);
+});
+
+test('expired semantic and batch work cannot execute after a busy debugger unlocks', async () => {
+  const h = harness({ executeResult: semanticReply });
+  let now = 100;
+  h.context.Date = { now: () => now };
+  const first = h.context.withDebuggerLock(2, () => { now += 12000; });
+  const act = h.context.handleSemantic(click, {});
+  const batch = h.context.handleBatch({ tabId: 2, commands: [click], budgetMs: 1000 }, {});
+  await first;
+  assert.match((await act).error, /expired/);
+  assert.match((await batch).results[0].error, /deadline/);
+  assert.equal(h.calls.execute.length + h.calls.attach.length + h.calls.send.length, 0);
+});
+
+test('pause received while a JS fallback attaches blocks the pending write but still detaches', async () => {
+  const h = harness({
+    executeResult: async () => { throw new Error('unsafe-eval blocked'); },
+    attach: async () => h.context.handleExtMessage({ cmd: 'hud_pause_set', paused: true }, { tab: { id: 2 } })
+  });
+  const batch = await h.context.handleBatch({ tabId: 2, commands: [{ cmd: 'js', code: '1 + 2' }] }, {});
+  assert.equal(batch.results[0].ok, false);
+  assert.match(batch.results[0].error, /paused/);
+  assert.equal(h.calls.send.length, 0);
+  assert.equal(h.calls.detach.length, 1);
 });

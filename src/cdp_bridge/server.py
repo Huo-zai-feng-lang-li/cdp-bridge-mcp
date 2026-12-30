@@ -271,7 +271,7 @@ async def browser_observe(tab_id: str = "", limit: int = 80) -> str:
 
 @mcp.tool()
 @_tool_contract
-async def browser_act(page_revision: str, ref: str, action: str, tab_id: str = "", value: str = "", wait_ms: int = 300) -> str:
+async def browser_act(page_revision: str, ref: str, action: str, tab_id: str = "", value: str = "", wait_ms: int = 80) -> str:
     """Click, fill, hover, press a key, or scroll on a control returned by browser_observe.
 
     Args:
@@ -280,10 +280,11 @@ async def browser_act(page_revision: str, ref: str, action: str, tab_id: str = "
         action: One of "click", "fill", "hover", "press", or "scroll".
         tab_id: Optional tab ID. Uses active tab if empty.
         value: Text for "fill" (native <select> accepts an option's value or visible label), key name (e.g. "Enter", "Escape") for "press", or direction/pixels ("top", "bottom", "300") for "scroll".
-        wait_ms: Milliseconds to wait after action for DOM updates (default 300ms, up to 5000ms).
+        wait_ms: Milliseconds to settle before checking the result (default 80, range 0..5000).
+            Even at 0, fill briefly waits to detect a reverted value. Use browser_wait for later effects.
 
-    References remain valid within 60 seconds on the same page, supporting fluent multi-step form pipelines.
-    A stale result means the page navigated or the target disappeared; call browser_observe again.
+    References expire after 60 seconds and may become stale sooner. Observe again on stale or
+    requires_observe. Check the page before retrying an unverified action.
     """
     def _run(d, sessions, token):
         session_id, _ = _select_tab(d, sessions, token, tab_id)
@@ -383,7 +384,8 @@ async def browser_execute_js(script: str, switch_tab_id: str = "", no_monitor: b
     Args:
         script: JavaScript code to execute (or JSON command for CDP operations).
         switch_tab_id: Execute on this tab without changing the active MCP tab.
-        no_monitor: Skip DOM change monitoring (faster, less info).
+        no_monitor: Skip the DOM diff and transient text collection for faster reads. By default,
+            monitor during execution and for about 80ms afterward. Use browser_wait for later changes.
         max_chars: Maximum returned result characters (1000..500000, default 100000); larger values are truncated with truncated=true.
     """
     if not isinstance(max_chars, int) or isinstance(max_chars, bool) or max_chars < 1000 or max_chars > 500000:
@@ -899,6 +901,11 @@ async def browser_console_messages(tab_id: str = "") -> str:
         data = _driver_data(d.execute_js(js_code, session_id=session_id, token=token))
         if not isinstance(data, dict):
             raise RuntimeError("Invalid console response")
+        title = data.get("title")
+        if isinstance(title, str):
+            # Match background.js: remove just one marker, even on a tab with no title.
+            marker = r"^\[(?:(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] )?AI 操作中|AI 暂停)\](?: |\Z)"
+            data = {**data, "title": re.sub(marker, "", title, count=1)}
         return json.dumps({"status": "success", "data": data}, ensure_ascii=False)
     return await _run_tool(_run)
 

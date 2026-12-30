@@ -69,7 +69,15 @@ codex mcp add cdp-bridge uvx cdp-bridge@latest
 | 截图与诊断 | `browser_screenshot`、`browser_save_image`、`browser_network_requests`、`browser_console_messages` |
 | 扩展 | `browser_reload_extension` |
 
-`browser_observe` 返回的引用用于 `browser_act`；`browser_act` 支持点击、填写、悬停、按键和滚动。调用时可用 `tab_id` / `switch_tab_id` 指定目标标签页。
+`browser_observe` 返回的引用用于 `browser_act`。建议每次显式传 `tab_id` / `switch_tab_id`，尤其是多人、多标签或多个 MCP 客户端同时操作时。`browser_switch_tab` 只切换 MCP 的默认标签，不改浏览器可见页面；`browser_focus_tab` 才会真正激活标签并聚焦窗口。
+
+### 操作与人工接管
+
+- 先观察，再用同一 `page_revision` 和控件 `ref` 执行动作。识别结果优先列出视口内控件，不包含扩展自己的暂停按钮。`truncated: true` 表示仍有未列出的控件，可滚动后重新观察。
+- `click`、`hover`、`press` 通过浏览器原生 CDP 输入执行，依赖调试器可用。`click` / `hover` 需要目标标签当前可见；隐藏标签会直接返回 `requires_focus`，且不会发送鼠标事件。由使用者决定是否用 `browser_focus_tab` 切到该标签（会真实切换并聚焦窗口，用户看得见），再 `browser_observe` 继续。`press`、`fill`、`scroll` 可在后台标签使用。需要悬停的菜单先 `hover`，再确认菜单出现。遇到遮挡先处理遮挡，不要用脚本补点。文本输入用 `fill`。
+- 人要接手时，先在页面提示条或扩展面板暂停当前标签页。暂停阻止后续操作（包括对该标签的写入、关闭、导航和强制聚焦），不撤销已发出的输入；只读的 `browser_observe` 仍可用。恢复由人操作，恢复后重新观察再继续。
+- 动作完成不等于业务完成。对保存、支付等操作，用 `browser_wait` 等待明确的页面结果。出现 `requires_observe: true` 或操作结果不明时，重新读取页面，不要自动重试提交。
+- 启用页面提醒时，正在操作的标签会在标签条标题前显示 `[AI 操作中]`，人工暂停显示 `[AI 暂停]`。提醒淡出后恢复原网页标题，网页自己改标题不会被旧快照覆盖；工具返回的标题已去掉内部前缀。扩展图标同时显示最近操作的标签数，动作结束后保留约 1.5 秒再收起。连续快速操作时，胶囊文字约每 0.7 秒最多更新一次，短操作合并为“连续操作”，最后一次结束后约 0.55 秒显示最终结果，不再逐步闪烁；真正动作不等待。错误、未确认和人工暂停立即提示。关闭“操作边缘提醒”后不再加标题前缀，但已暂停页面仍保留恢复入口。
 
 ## 注意事项
 
@@ -77,14 +85,14 @@ codex mcp add cdp-bridge uvx cdp-bridge@latest
 - 浏览器对话框改为非阻塞：`alert` 显示短暂提示，`confirm` 取消并返回 `false`，`prompt` 取消并返回 `null`。
 - `browser_batch` 可能返回 `partial` 和 `failures`，需逐项检查结果。超时只说明未在时限内收到回执，命令可能已送达；不要盲目重放点击、填写、导航等操作。
 - `browser_console_messages` 只返回最近的 `error` / `unhandledrejection` 缓存（最多 50 条），不是完整 DevTools Console 历史。
-- 多个 MCP 客户端可共用主桥（`18765` / `18766`）；后启动的实例可能通过 remote 模式代理。**多客户端并发时必须每次显式传入 `tab_id` / `switch_tab_id`**（`switch_tab` 后的隐式默认标签在同服务多会话间共享，会有串台竞态）；连接丢失后的命令不会自动重放。
+- 多个 MCP 客户端可共用主桥（`18765` / `18766`）。后启动的实例可能通过 remote 模式代理；每个 MCP 会话可有自己的默认标签，同一标签的页面内容仍然共享。
 - 只连接可信的 MCP 客户端。`browser_reload_extension` 只重载浏览器扩展，不会更新 Python MCP 进程；`uvx cdp-bridge@latest` 也不会读取当前工作区。修改 `server.py`、`simphtml.py` 或 `TMWebDriver.py` 后需重启 Python MCP/主桥进程才会生效。
 - `browser_new_tab` 省略 `url` 时默认打开主桥本地 HTTP 服务提供的空白页（`/blank`，可立即执行 JS）；`browser_new_tab` 与 `browser_navigate` 仅接受 `http(s)` URL，其他协议（`data:`、`javascript:`、`file:` 等）返回 `error` 且不创建/不跳转标签。
 - `browser_navigate` 等到目标 URL 提交且文档至少 `interactive` 后才返回 `success`（最长约 10s）；不可达/错误页或超时返回非 `success`，不会重发导航。Hash 跳转使用浏览器原生导航，不再额外合成重复的 `hashchange`/`popstate`。
-- `browser_execute_js` 默认 `no_monitor=false`（DOM 变化监控，单次额外约 1s 以上开销），高频调用建议显式传 `no_monitor: true`；纯 JSON 数组/对象字符串按 JS 字面量求值，含 `cmd` 的 JSON 对象仍按扩展/CDP 指令路由。
-- `browser_act` 的 `fill` 会回读校验写入值，若被浏览器清空/钳制（如非法 `date/time`）或违反原生约束（如非法 `email/url/range`）会恢复原值、不派发 `input/change` 并返回 `error`；原生单选 `<select>` 支持 option value 或 label。`scroll` 优先滚目标元素，否则滚最近可滚动祖先或窗口。`click`/`hover`/`press` 为合成事件（`isTrusted=false`）：不触发 CSS `:hover`，`press` 不插入文本字符（输入文本请用 `fill`）。
+- `browser_execute_js` 默认启用短时 DOM 变化监控，不承诺捕获之后的异步更新。纯读取或高频调用传 `no_monitor: true`。纯 JSON 数组/对象字符串按 JS 字面量求值，含 `cmd` 的 JSON 对象仍按扩展/CDP 指令路由。
+- `browser_act` 的 `wait_ms` 默认 80ms，显式的 `0` 跳过普通等待，但填写仍有短暂回读保护。`fill` 对原生非法值回滚且不派发 `input/change`；写入后若被框架还原，按未确认处理。原生单选 `<select>` 可填 option 的 value 或标签。`scroll` 优先滚动最近的可滚动容器。
 - `browser_wait` 遇到 JS 语法错误（`SyntaxError`）立即返回 `status: "error"`，正常等待条件未满足才返回 `status: "timeout"`；选定标签后至少探测 1 次（`timeout=0` 仍为单次探测）。
-- 返回 JSON 中的 `status` 目前按工具区分：`success` / `error`，以及 `execute_js` 的 `failed`、`batch` 的 `partial`、`act` 的 `stale`、`wait`/`navigate`/`batch` 的 `timeout`。业务失败时 MCP 协议层 `isError` 通常为 `false`（参数 schema 校验失败或未知工具才为 `true`），请解析文本 JSON 的 `status` 判断结果。
+- 检查 JSON `status`（`success` / `error` / `timeout` / `partial`）；非成功结果会设置 MCP `isError: true`。`browser_act` 的 `code` 可进一步说明原因：`stale` 重新观察，`blocked` 检查遮挡或焦点，`conflict` 等待人工编辑结束，`unverified` 先核对实际结果，`requires_focus` 先按来源切到前台并重新观察。
 - 隐私：`browser_scan`（HTML 与纯文本）和 `browser_observe` 均不输出 `password` 输入框的值。严格 CSP（禁止 `unsafe-eval`）页面下脚本执行类工具会自动通过 CDP `Runtime.evaluate` 回退执行。
 
 ## 本地运行与测试
@@ -95,6 +103,14 @@ codex mcp add cdp-bridge uvx cdp-bridge@latest
 ./.venv/Scripts/python.exe -B -c "import sys,unittest; sys.path.insert(0,'src'); suite=unittest.defaultTestLoader.discover('tests', pattern='test*.py'); result=unittest.TextTestRunner(verbosity=2).run(suite); raise SystemExit(not result.wasSuccessful())"
 node --test --test-isolation=none tests/*.test.js
 ```
+
+可选的真机端到端回归（先启动当前 `src` 的本地服务并加载最新扩展；脚本只连接已有本地桥，自建合成页用完即关）：
+
+```bash
+./.venv/Scripts/python.exe -B tests/e2e_browser.py --run
+```
+
+人工接管验收使用 `--pause-only`：由人在合成页点击浮标暂停、按页面提示恢复；脚本不会代替人点确认。
 
 使用当前 `src` 启动本地 MCP 服务：
 

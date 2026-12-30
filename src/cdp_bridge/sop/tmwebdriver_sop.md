@@ -42,7 +42,7 @@ fetch('PDF_URL').then(r=>r.blob()).then(b=>{
 
 ## CDP桥(tmwd_cdp_bridge扩展) ⭐首选
 扩展路径：`assets/tmwd_cdp_bridge/`(需安装，含debugger权限)
-⚠TID约定标识：首次运行自动生成到`assets/tmwd_cdp_bridge/config.js`(已gitignore)，扩展通过manifest引用
+⚠TID DOM命令通道已移除（任意网页可借TID元素驱动扩展跨标签执行命令，属安全洞）；扩展不再接受页面DOM发起的命令
 优先使用 MCP 工具：`browser_batch`。必要时也可用 `browser_execute_js` script直传JSON字符串（工具层自动识别对象格式，走WS→background.js cmd路由）
 ```js
 browser_batch commands='[{"cmd":"cdp","method":"Page.bringToFront","params":{}}]'
@@ -51,7 +51,7 @@ browser_execute_js script='{"cmd":"contentSettings","type":"automaticDownloads",
 browser_execute_js script='{"cmd": "tabs"}'
 // 返回值直接是JSON结果
 ```
-通信方式：⭐MCP 专用工具(首选) | JSON字符串直传 | TID DOM方式(TID元素+MutationObserver，browser_scan/browser_execute_js底层依赖)
+通信方式：⭐MCP 专用工具(首选) | JSON字符串直传（browser_scan/browser_execute_js 走 WS→background.js cmd 路由，不依赖页面DOM）
 单命令：`{cmd:'tabs'}` | `{cmd:'cookies'}` | `{cmd:'cdp', tabId:N, method:'...', params:{...}}` | `{cmd:'management', method:'list|reload|disable|enable', extId:'...'}`
 - management：list返回所有扩展信息；reload/disable/enable需传extId
 - contentSettings：`{cmd:'contentSettings', type:'automaticDownloads', pattern:'https://*/*', setting:'allow'}`

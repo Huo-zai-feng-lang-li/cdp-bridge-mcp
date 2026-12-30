@@ -63,6 +63,15 @@ class ScanReliabilityTests(unittest.TestCase):
         self.assertLessEqual(len(output), 120)
         self.assertIn("[TRUNCATED", output)
 
+    def test_text_only_skips_list_detection_but_html_still_uses_it(self):
+        text = ExecuteStub({"data": "  title     here"})
+        self.assertEqual("title here", simphtml.get_html(text, cutlist=True, text_only=True))
+        self.assertEqual(1, len(text.calls))
+        self.assertNotIn("findMainList", text.calls[0][0])
+        html = ExecuteStub({"data": []}, {"data": "<p>title</p>"})
+        self.assertEqual("<p>title</p>", simphtml.get_html(html, cutlist=True))
+        self.assertEqual(2, len(html.calls))
+
     def test_smart_truncate_keeps_partial_large_child(self):
         soup = BeautifulSoup(
             "<main>" + "".join("<section>" + ("x" * 5000) + "</section>" for _ in range(10)) + "</main>",
@@ -149,17 +158,71 @@ class ScanReliabilityTests(unittest.TestCase):
 
     def test_execute_js_rich_monitor_key_is_scoped_and_stopped(self):
         driver = ExecuteStub(
-            {"data": "<p>before</p>"},
-            {"data": None},
-            {"data": []},
-            {"data": "<p>after</p>"},
+            {"data": "<p>before</p>"}, {"data": None},
+            {"data": {"changed": True, "after": "<p>after</p>", "transients": ["temporary notice"]}},
         )
-        with mock.patch.object(simphtml.time, "sleep", return_value=None):
-            result = simphtml.execute_js_rich("return null", driver, session_id="tab-1")
+        result = simphtml.execute_js_rich("return null", driver, session_id="tab-1")
         self.assertEqual("success", result["status"])
+        self.assertIn("DOM变化量: 1", result["diff"])
+        self.assertIn("<p>after</p>", result["diff"])
+        self.assertEqual(["temporary notice"], result["transients"])
+        self.assertTrue(all(call[1] == "tab-1" for call in driver.calls))
+        self.assertEqual(3, len(driver.calls))
         match = re.search(r"_tm_[0-9a-f]{32}", driver.calls[0][0])
         self.assertIsNotNone(match)
         self.assertIn(match.group(0), driver.calls[2][0])
+
+    def test_idle_monitor_skips_html_parsing_and_no_monitor_uses_one_call(self):
+        idle = {"data": {"changed": False, "after": None, "transients": []}}
+        driver = ExecuteStub({"data": "<main>content</main>"}, {"data": False}, idle)
+        event = mock.Mock(spec=threading.Event)
+        event.is_set.return_value = event.wait.return_value = False
+        with mock.patch.object(simphtml, "_clean_page") as clean:
+            result = simphtml.execute_js_rich("false", driver, cancel_event=event)
+            clean.assert_not_called()
+        event.wait.assert_called_once_with(0.08)
+        self.assertIn("DOM变化量: 0", result["diff"])
+        self.assertEqual("页面无明显变化", result["suggestion"])
+        self.assertFalse(result["js_return"])
+        self.assertEqual(3, len(driver.calls))
+        self.assertNotIn("setInterval", driver.calls[0][0])
+        fast = ExecuteStub({"data": False})
+        result = simphtml.execute_js_rich("false", fast, no_monitor=True, cancel_event=event)
+        self.assertEqual([("false", None, None)], fast.calls)
+        self.assertNotIn("diff", result)
+        self.assertNotIn("transients", result)
+        event.wait.assert_called_once()
+
+    def test_missing_monitor_and_snapshot_failure_never_claim_no_change(self):
+        for report in (None, {"transients": []}, {"changed": True, "after": None, "transients": ["pending change"]}):
+            with self.subTest(report=report):
+                driver = ExecuteStub({"data": "<p>before</p>"}, {"data": 1}, {"data": report})
+                result = simphtml.execute_js_rich("return 1", driver)
+                self.assertEqual("页面变化监控不可用", result["diff"])
+                self.assertNotIn("suggestion", result)
+                self.assertEqual((report or {}).get("transients", []), result["transients"])
+                self.assertEqual(1, result["js_return"])
+
+    def test_script_errors_and_reload_release_monitor_without_replay(self):
+        for response, code in ((RuntimeError("failure"), "js_error"), ({"closed": 1}, "reloaded"),
+                               ({"timed_out": True}, "timeout")):
+            with self.subTest(code=code):
+                driver = ExecuteStub({"data": "<p>before</p>"}, response, ConnectionError("disconnected"))
+                result = simphtml.execute_js_rich("doWork()", driver)
+                self.assertEqual(code, result["code"])
+                self.assertEqual(3, len(driver.calls))
+                self.assertEqual(1, sum(script == "doWork()" for script, *_ in driver.calls))
+                self.assertIn("_tm_", driver.calls[-1][0])
+
+    def test_cancel_during_settle_discards_monitor_and_does_not_snapshot(self):
+        driver = ExecuteStub({"data": "<p>before</p>"}, {"data": True}, {"data": None})
+        event = mock.Mock(spec=threading.Event)
+        event.is_set.return_value = False
+        event.wait.return_value = True
+        result = simphtml.execute_js_rich("run()", driver, cancel_event=event)
+        self.assertEqual("cancelled", result["code"])
+        self.assertIn("discard", driver.calls[-1][0])
+        self.assertEqual(3, len(driver.calls))
 
     def test_execute_js_rich_cancel_after_baseline_skips_user_script(self):
         cancel_event = threading.Event()
@@ -172,18 +235,18 @@ class ScanReliabilityTests(unittest.TestCase):
                 return response
 
         driver = CancelAfterBaseline({"data": "<p>before</p>"}, {"data": []})
-        with mock.patch.object(simphtml.time, "sleep", return_value=None):
-            result = simphtml.execute_js_rich("return 1", driver, session_id="tab-1", cancel_event=cancel_event)
+        result = simphtml.execute_js_rich("return 1", driver, session_id="tab-1", cancel_event=cancel_event)
         self.assertEqual("error", result["status"])
         self.assertEqual(2, len(driver.calls))
         self.assertNotIn("return 1", "".join(call[0] for call in driver.calls))
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertIn("discard", driver.calls[-1][0])
 
     def test_js_scan_helpers_populate_nodeinfo_and_have_no_debug_console_logs(self):
         self.assertIn('nodeInfo.set(clone, info);', simphtml.js_optHTML)
         self.assertNotIn('console.log(', simphtml.js_optHTML)
         self.assertNotIn('console.log(', simphtml.js_findMainList)
         self.assertIn("sourceNode.tagName === 'INPUT' && sourceNode.type === 'password'", simphtml.js_optHTML)
+
+
+if __name__ == "__main__":
+    unittest.main()

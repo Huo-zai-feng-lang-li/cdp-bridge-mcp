@@ -1,46 +1,45 @@
 // This function is serialized by chrome.scripting.executeScript into the isolated world.
 // Keep its helpers inside the function so they are available after serialization.
 async function semanticPageOperation(request) {
-  try {
-    const normalize = s => (s || '').replace(/\s+/g, ' ').trim();
-    const stateKey = '__cdpBridgeSemanticStateV1';
+  const normalize = s => (s || '').replace(/\s+/g, ' ').trim();
+  const stateKey = '__cdpBridgeSemanticStateV1';
   const lifetimeMs = 60000;
   const maxStates = 8;
-  // 多个代理可各自 observe：按 page_revision 保存多份 refs，避免后者把前者手里的 ref 顶掉
+  // Revisions share edit counters, not values. Keep snapshots inside the isolated world.
   const loadStates = () => {
-    const current = globalThis[stateKey];
-    if (current instanceof Map) return current;
-    const store = new Map();
-    if (current && current.pageRevision) store.set(current.pageRevision, current);
-    globalThis[stateKey] = store;
+    const store = globalThis[stateKey] ??= new Map();
+    if (store.edits) return store;
+    store.edits = new WeakMap();
+    store.composing = new WeakSet();
+    store.version = 0;
+    const track = event => {
+      const el = event.composedPath()[0];
+      store.edits.set(el, ++store.version);
+      if (event.type === 'compositionstart') store.composing.add(el);
+      if (event.type === 'compositionend') store.composing.delete(el);
+    };
+    for (const type of ['input', 'change', 'compositionstart', 'compositionend']) {
+      globalThis.addEventListener(type, track, true);
+    }
+    globalThis.addEventListener('blur', event => store.composing.delete(event.composedPath()[0]), true);
+    // A hover popup can still race the final hit test. Observe delivery, never cancel or replay it.
+    const delivered = event => {
+      const click = store.click;
+      if (!click || !event.isTrusted || event.button !== 0) return;
+      if (Date.now() > click.until) { delete store.click; return; }
+      if (!event.composedPath().includes(click.el)) click.pending.hit = 'blocked';
+      else if (event.type === 'click') click.pending.hit = 'success';
+      if (click.pending.hit) delete store.click;
+    };
+    for (const type of ['pointerdown', 'click']) globalThis.addEventListener(type, delivered, { capture: true, passive: true });
     return store;
   };
   const purgeStates = store => {
     const now = Date.now();
+    if (store.click?.until < now) delete store.click;
     for (const [key, value] of [...store.entries()]) if (now > value.expiresAt) store.delete(key);
     while (store.size > maxStates) store.delete(store.keys().next().value);
   };
-  if (!globalThis.__cdp_bridge_console_logs) {
-    globalThis.__cdp_bridge_console_logs = [];
-    globalThis.addEventListener('error', e => {
-      globalThis.__cdp_bridge_console_logs.push({
-        type: 'error',
-        message: e.message || String(e),
-        filename: e.filename,
-        lineno: e.lineno,
-        timestamp: Date.now()
-      });
-      if (globalThis.__cdp_bridge_console_logs.length > 50) globalThis.__cdp_bridge_console_logs.shift();
-    });
-    globalThis.addEventListener('unhandledrejection', e => {
-      globalThis.__cdp_bridge_console_logs.push({
-        type: 'unhandledrejection',
-        reason: String(e.reason?.stack || e.reason || e),
-        timestamp: Date.now()
-      });
-      if (globalThis.__cdp_bridge_console_logs.length > 50) globalThis.__cdp_bridge_console_logs.shift();
-    });
-  }
   const roleOf = el => {
     const explicit = el.getAttribute('role');
     if (explicit) return explicit;
@@ -120,26 +119,39 @@ async function semanticPageOperation(request) {
     return '';
   };
 
+  const labelText = (node, control) => {
+    if (!node || node === control) return '';
+    if (!node.contains?.(control)) return node.textContent || '';
+    return Array.from(node.childNodes, child => labelText(child, control)).join(' ');
+  };
   const nameOf = el => {
     const root = el.getRootNode();
     const labelledBy = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
-    const labelled = labelledBy.map(id => root.getElementById?.(id)?.textContent || '').join(' ');
+    const labelled = labelledBy.map(id => labelText(root.getElementById?.(id), el)).join(' ');
     if (normalize(labelled)) return normalize(labelled);
     if (normalize(el.getAttribute('aria-label'))) return normalize(el.getAttribute('aria-label'));
-    if (el.labels?.length) return normalize([...el.labels].map(label => label.textContent).join(' '));
+    if (el.labels?.length) {
+      const text = normalize(Array.from(el.labels, label => labelText(label, el)).join(' '));
+      if (text) return text;
+    }
     if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type) && el.value) {
       return normalize(el.value);
     }
-    const text = normalize(el.innerText || el.textContent || el.getAttribute('placeholder') ||
+    // Editable text and option captions are values, not stable control names.
+    const content = isInputLike(el) ? '' : el.innerText || el.textContent;
+    const text = normalize(content || el.getAttribute('placeholder') ||
       el.getAttribute('title') || el.getAttribute('name') || '');
     if (text) return text;
-    const inferred = inferIconName(el);
-    if (inferred) return inferred;
-    return '';
+    return isInputLike(el) ? '' : inferIconName(el);
   };
+  const excluded = '#cdp-bridge-hud-root, #ljq-ind, [hidden], [aria-hidden="true"], [inert]';
+  const parentOf = el => el.assignedSlot || el.parentElement || el.getRootNode()?.host;
   const visible = (el, initialStyle) => {
     if (!el.isConnected) return false;
-    if (el.closest('#ljq-ind, [hidden], [aria-hidden="true"], [inert]')) return false;
+    for (let node = el; node; node = node.getRootNode().host) {
+      if (node.closest(excluded)) return false;
+    }
+    initialStyle ||= getComputedStyle(el);
     if (typeof el.checkVisibility === 'function') {
       try {
         if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true })) return false;
@@ -147,20 +159,49 @@ async function semanticPageOperation(request) {
     } else {
       let current = el;
       while (current) {
-        const currentStyle = current === el && initialStyle ? initialStyle : getComputedStyle(current);
+        const currentStyle = current === el ? initialStyle : getComputedStyle(current);
         if (currentStyle.display === 'none' || currentStyle.visibility === 'hidden' || currentStyle.visibility === 'collapse' ||
             currentStyle.opacity === '0' || currentStyle.contentVisibility === 'hidden') return false;
-        current = current.parentElement || current.getRootNode?.().host || null;
+        current = parentOf(current);
       }
     }
-    const style = initialStyle || getComputedStyle(el);
+    const style = initialStyle;
     if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
         style.opacity === '0' || style.pointerEvents === 'none' || style.contentVisibility === 'hidden') return false;
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    return rect.width > 0 && rect.height > 0 ? rect : null;
+  };
+  const inViewport = rect => rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
+  // Follow the actual hit through open roots. A host alone cannot prove an inner hit.
+  const hitAt = (el, x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    while (hit?.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    for (let node = hit; node; node = parentOf(node)) {
+      if (node === el) return true;
+    }
+    return false;
+  };
+  const pointFor = (el, rect = el.getBoundingClientRect()) => {
+    const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
+    const width = Math.min(innerWidth, rect.right) - left;
+    const height = Math.min(innerHeight, rect.bottom) - top;
+    if (width <= 0 || height <= 0) return null;
+    for (const [fx, fy] of [[.5, .5], [.2, .2], [.8, .2], [.2, .8], [.8, .8]]) {
+      const x = left + width * fx, y = top + height * fy;
+      if (hitAt(el, x, y)) return { x, y };
+    }
+    return null;
   };
   const isDisabled = el => Boolean((typeof el.matches === 'function' && el.matches(':disabled')) ||
     el.disabled || el.getAttribute('aria-disabled') === 'true');
+  const isReadonly = el => Boolean(el.readOnly || el.hasAttribute('readonly') || el.getAttribute('aria-readonly') === 'true');
+  const masked = el => el.type === 'password' || el.type === 'file';
+  const optionLabel = option => normalize(option.label || option.textContent);
+  let optionsLeft = 80; // Bound the whole observation, not just each select.
   const describe = (el, ref) => {
     const rect = el.getBoundingClientRect();
     const description = {
@@ -169,21 +210,33 @@ async function semanticPageOperation(request) {
       name: nameOf(el),
       tag: el.tagName.toLowerCase(),
       disabled: isDisabled(el),
-      in_viewport: rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth,
+      in_viewport: inViewport(rect),
       bounds: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) }
     };
+    if (isInputLike(el)) description.readonly = isReadonly(el);
     if (el.tagName === 'INPUT') {
       description.type = el.type || 'text';
       if (['checkbox', 'radio'].includes(el.type)) description.checked = el.checked;
-      else if (el.type === 'password') description.has_value = Boolean(el.value);
+      else if (masked(el)) description.has_value = Boolean(el.value);
       else description.value = String(el.value || '').slice(0, 160);
     } else if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
       description.value = String(el.value || '').slice(0, 160);
     }
+    if (el.tagName === 'SELECT') {
+      description.total_options = el.options.length;
+      description.options = [];
+      const count = Math.min(el.options.length, 8, optionsLeft);
+      for (let i = 0; i < count; i++) {
+        const option = el.options[i];
+        description.options.push({ label: optionLabel(option).slice(0, 64),
+          value: String(option.value ?? '').slice(0, 64), disabled: isOptionDisabled(option) });
+      }
+      optionsLeft -= count;
+    }
     return description;
   };
-  const signatureOf = el => [
-    roleOf(el), nameOf(el), el.tagName, el.getAttribute('type') || '',
+  const signatureOf = (el, control) => [
+    control?.role ?? roleOf(el), control?.name ?? nameOf(el), el.tagName, el.type || el.getAttribute('type') || '',
     el.getAttribute('href') || '', el.closest('form')?.getAttribute('action') || ''
   ].join('|');
   const isInputLike = el => {
@@ -197,7 +250,7 @@ async function semanticPageOperation(request) {
     const byValue = options.find(option => String(option.value ?? '') === fillValue);
     if (byValue) return { option: byValue };
     const label = normalize(fillValue);
-    const byLabel = options.filter(option => normalize(option.textContent || option.label) === label);
+    const byLabel = options.filter(option => optionLabel(option) === label || normalize(option.textContent) === label);
     if (byLabel.length === 1) return { option: byLabel[0] };
     return {
       error: byLabel.length ? 'Ambiguous option label in select. Use the option value instead.' : 'Option not found in select.'
@@ -223,7 +276,7 @@ async function semanticPageOperation(request) {
     }
     if (want !== '' && actual === '') return 'Browser rejected value (value became empty after fill)';
     if (['text', 'search', 'url', 'tel', 'password'].includes(type) || el instanceof HTMLTextAreaElement) {
-      if (actual !== String(value)) return 'Browser changed value unexpectedly: ' + JSON.stringify(actual.slice(0, 80));
+      if (actual !== String(value)) return 'Browser changed value unexpectedly.';
     }
     if (typeof el.checkValidity === 'function' && !el.checkValidity()) return 'Value fails native constraint validation';
     return null;
@@ -254,119 +307,57 @@ async function semanticPageOperation(request) {
   const scrollContainerFor = el => {
     if (el === document.body || el === document.documentElement) return window;
     if (canScrollY(el)) return el;
-    let cur = el.parentElement || null;
+    let cur = parentOf(el);
     while (cur && cur !== document.body && cur !== document.documentElement) {
       if (canScrollY(cur)) return cur;
-      cur = cur.parentElement || null;
+      cur = parentOf(cur);
     }
     return window;
   };
 
-  const candidates = () => {
+  const candidates = limit => {
     const selector = 'button, a[href], input:not([type="hidden"]), textarea, select, summary, [role="button"], [role="link"], [role="textbox"], [role="menuitem"], [role="tab"], [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [onclick], .el-button, [class*="-btn"], [class*="btn-"], .button, .btn';
-    const found = [];
-    const seen = new Set();
+    const container = 'button, a[href], summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], .el-button';
+    const hits = [], covered = [], offscreen = [];
+    let total = 0;
+    const collect = (el, style) => {
+      if (!isInputLike(el) && el.parentElement?.closest(container)) return;
+      const rect = visible(el, style);
+      if (!rect) return;
+      total++;
+      if (hits.length === limit) return;
+      const bucket = !inViewport(rect) ? offscreen : pointFor(el, rect) ? hits : covered;
+      if (bucket.length < limit) bucket.push(el);
+    };
     const visit = root => {
-      for (const el of root.querySelectorAll(selector)) {
-        if (!seen.has(el) && visible(el)) {
-          // 如果子元素并非输入框，且祖先已经是可点击容器，则跳过子元素
-          if (!isInputLike(el)) {
-            const parentInteractive = el.parentElement?.closest('button, a[href], summary, [role="button"], [role="link"], [role="tab"], .el-button');
-            if (parentInteractive) continue;
-          }
-          seen.add(el);
-          found.push(el);
-        }
+      const explicit = new Set(root.querySelectorAll(selector));
+      for (const el of explicit) collect(el);
+      // Use the shadow-host walk for cursor hints too; skip plain layout/text leaves.
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot && !el.closest(excluded)) visit(el.shadowRoot);
+        if (explicit.has(el) || !['DIV', 'SPAN', 'I', 'svg'].includes(el.tagName)) continue;
+        if ((el.tagName === 'DIV' || el.tagName === 'SPAN') && !el.hasAttributes()) continue;
+        if (el.children.length && (el.tagName !== 'SPAN' || el.textContent.length >= 30)) continue;
+        const style = getComputedStyle(el);
+        if (style.cursor === 'pointer') collect(el, style);
       }
-      for (const el of root.querySelectorAll('div, span, i, svg')) {
-        if (seen.has(el) || !(el.children.length === 0 || (el.tagName === 'SPAN' && el.textContent.trim().length < 30))) continue;
-        let style;
-        try { style = getComputedStyle(el); } catch (_) { continue; }
-        if (style.cursor !== 'pointer' || !visible(el, style)) continue;
-        // 关键过滤：若子元素位于可交互按钮/链接/Tab内部，绝不独立作为候选控件
-        if (el.closest('button, a, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], .el-button, [class*="-btn"], [class*="btn-"]')) {
-          continue;
-        }
-        seen.add(el);
-        found.push(el);
-      }
-      for (const el of root.querySelectorAll('*')) if (el.shadowRoot) visit(el.shadowRoot);
     };
     visit(document);
-
-    // 最终过滤：消除父子双重包含（若父子都在 found 中且父是按钮/链接，去除子）
-    return found.filter(el => {
-      if (isInputLike(el)) return true;
-      const ancestor = el.parentElement?.closest('button, a, summary, [role="button"], [role="link"], [role="tab"]');
-      return !(ancestor && found.includes(ancestor));
-    });
+    return { total, controls: hits.concat(covered, offscreen).slice(0, limit) };
   };
   const textLines = () => [...new Set((document.body?.innerText || '').slice(0, 20000)
     .split(/\n+/).map(normalize).filter(Boolean))];
-  const summary = () => ({ url: location.href, title: document.title, lines: textLines() });
-  const diff = (before, after) => {
-    const beforeLines = new Set(before.lines);
-    const afterLines = new Set(after.lines);
-    return {
-      url_changed: before.url !== after.url,
-      title_changed: before.title !== after.title,
-      added_text: after.lines.filter(line => !beforeLines.has(line)).slice(0, 10),
-      removed_text: before.lines.filter(line => !afterLines.has(line)).slice(0, 10)
-    };
-  };
-
-  if (request.method === 'summary') return { status: 'success', ...summary() };
-
-  if (request.method === 'observe') {
-    const limit = Math.max(1, Math.min(Number(request.limit) || 80, 150));
-    const all = candidates();
-    const refs = new Map();
-    const controls = all.slice(0, limit).map((el, index) => {
-      const ref = `e${index + 1}`;
-      const control = describe(el, ref);
-      refs.set(ref, { el, signature: signatureOf(el) });
-      return control;
-    });
-    const randomBytes = crypto.getRandomValues(new Uint8Array(16));
-    const pageRevision = [...randomBytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    const store = loadStates();
-    store.set(pageRevision, { pageRevision, url: location.href, expiresAt: Date.now() + lifetimeMs, refs });
-    purgeStates(store);
-    return {
-      status: 'success', page_revision: pageRevision, expires_in_ms: lifetimeMs,
-      url: location.href, title: document.title, controls, total_controls: all.length,
-      truncated: all.length > controls.length
-    };
-  }
-
-  if (request.method !== 'act') return { status: 'error', error: 'Unknown semantic operation' };
-  const store = loadStates();
-  const state = request.page_revision ? store.get(request.page_revision) : null;
-  if (!state || location.href !== state.url || Date.now() > state.expiresAt) {
-    if (state) store.delete(request.page_revision);
-    return { status: 'error', code: 'stale', error: 'Observation expired or page changed. Call browser_observe again.' };
-  }
-  const target = state.refs.get(request.ref);
-  if (!target || !visible(target.el) || signatureOf(target.el) !== target.signature) {
-    return { status: 'error', code: 'stale', error: 'Target changed or disappeared. Call browser_observe again.' };
-  }
-  const el = target.el;
-  if (isDisabled(el)) {
-    return { status: 'error', error: 'Target is disabled.' };
-  }
-  if (!['click', 'fill', 'press', 'scroll', 'hover'].includes(request.action)) {
-    return { status: 'error', error: 'action must be click, fill, press, scroll, or hover.' };
-  }
-  let isSelect = false;
-  let selectOption = null;
-  if (request.action === 'fill') {
+  const pageTitle = () => globalThis.__cdpBridgePageTitle?.() ?? document.title;
+  const summary = () => ({ url: location.href, title: pageTitle(), lines: textLines() });
+  const prepareFill = el => {
     let fillValue = String(request.value ?? '');
-    isSelect = el.tagName === 'SELECT';
+    const isSelect = el.tagName === 'SELECT';
+    let selectOption;
     const textInput = el instanceof HTMLInputElement && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'hidden'].includes(el.type);
     if (!isSelect && !textInput && !(el instanceof HTMLTextAreaElement) && !el.isContentEditable) {
       return { status: 'error', error: 'Target cannot be filled.' };
     }
-    if (el.readOnly || el.hasAttribute('readonly')) {
+    if (isReadonly(el)) {
       return { status: 'error', error: 'Target is read-only.' };
     }
     if (isSelect) {
@@ -390,128 +381,239 @@ async function semanticPageOperation(request) {
     if (lengthLimited && Number.isInteger(maxLength) && maxLength >= 0 && fillValue.length > maxLength) {
       return { status: 'error', error: 'Value exceeds maxLength.' };
     }
-    request = { ...request, value: fillValue };
-  }
-
-  const before = summary();
-  const targetBefore = describe(el, request.ref);
-  try {
-    const mouseOptions = () => {
-      const rect = el.getBoundingClientRect();
-      return {
-        bubbles: true, cancelable: true, composed: true,
-        clientX: Math.round(rect.left + rect.width / 2),
-        clientY: Math.round(rect.top + rect.height / 2), view: window
-      };
-    };
-
-    if (request.action === 'click') {
-      try { el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' }); } catch (_) {}
-      if (typeof el.focus === 'function') {
-        try { el.focus(); } catch (_) {}
-      }
-      const mouseOpts = mouseOptions();
-      const Pointer = globalThis.PointerEvent || globalThis.MouseEvent;
-      
-      el.dispatchEvent(new Pointer('pointerdown', mouseOpts));
-      el.dispatchEvent(new MouseEvent('mousedown', mouseOpts));
-      el.dispatchEvent(new Pointer('pointerup', mouseOpts));
-      el.dispatchEvent(new MouseEvent('mouseup', mouseOpts));
-      el.click();
-    } else if (request.action === 'hover') {
-      try { el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' }); } catch (_) {}
-      const mouseOpts = mouseOptions();
-      const Pointer = globalThis.PointerEvent || globalThis.MouseEvent;
-      el.dispatchEvent(new Pointer('pointerover', mouseOpts));
-      el.dispatchEvent(new MouseEvent('mouseover', mouseOpts));
-      el.dispatchEvent(new Pointer('pointerenter', mouseOpts));
-      el.dispatchEvent(new MouseEvent('mouseenter', mouseOpts));
-      el.dispatchEvent(new Pointer('pointermove', mouseOpts));
-      el.dispatchEvent(new MouseEvent('mousemove', mouseOpts));
-      // 为 Element Plus 折叠菜单浮层留出 180ms 挂载时间
-      await new Promise(r => setTimeout(r, 180));
-    } else if (request.action === 'press') {
-      const key = String(request.value || 'Enter');
-      try { el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' }); } catch (_) {}
-      if (typeof el.focus === 'function') el.focus();
-      const keyCodeMap = { 'Enter': 13, 'Escape': 27, 'Tab': 9, 'Backspace': 8, 'ArrowDown': 40, 'ArrowUp': 38, 'Space': 32 };
-      const keyCode = keyCodeMap[key] || (key.length === 1 ? key.charCodeAt(0) : 0);
-      const keyOpts = { key, code: key, which: keyCode, keyCode, bubbles: true, cancelable: true, composed: true, view: window };
-      const keydown = new KeyboardEvent('keydown', keyOpts);
-      el.dispatchEvent(keydown);
-      let keypress;
-      if (!keydown.defaultPrevented) {
-        keypress = new KeyboardEvent('keypress', keyOpts);
-        el.dispatchEvent(keypress);
-      }
-      el.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
-      const inputType = el instanceof HTMLInputElement ? el.type.toLowerCase() : '';
-      const canSubmit = el instanceof HTMLInputElement &&
-        !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden'].includes(inputType);
-      if (key === 'Enter' && canSubmit && !keydown.defaultPrevented && !keypress?.defaultPrevented) {
-        const form = el.closest('form');
-        if (form && typeof form.requestSubmit === 'function') {
-          try { form.requestSubmit(); } catch (_) {}
-        }
-      }
-      await new Promise(r => setTimeout(r, 100));
-    } else if (request.action === 'scroll') {
-      const val = String(request.value || 'down').toLowerCase().trim();
-      const scrollTarget = scrollContainerFor(el);
-      const winHeight = (document.documentElement && document.documentElement.scrollHeight) || (document.body && document.body.scrollHeight) || 0;
-      if (val === 'top') {
-        if (scrollTarget === window) window.scrollTo({ top: 0, behavior: 'instant' });
-        else scrollTarget.scrollTop = 0;
-      } else if (val === 'bottom') {
-        if (scrollTarget === window) window.scrollTo({ top: winHeight, behavior: 'instant' });
-        else scrollTarget.scrollTop = scrollTarget.scrollHeight || 0;
-      } else {
-        const n = Number(val);
-        const px = (val !== '' && Number.isFinite(n)) ? n : (val === 'up' ? -300 : 300);
-        if (scrollTarget === window) window.scrollBy({ top: px, behavior: 'instant' });
-        else scrollTarget.scrollTop = (scrollTarget.scrollTop || 0) + px;
-      }
-      await new Promise(r => setTimeout(r, 100));
+    return { value: fillValue, selectOption, optionValue: selectOption?.value };
+  };
+  const scroll = el => {
+    const val = String(request.value ?? 'down').toLowerCase().trim();
+    const scrollTarget = scrollContainerFor(el);
+    const winHeight = (document.documentElement && document.documentElement.scrollHeight) || (document.body && document.body.scrollHeight) || 0;
+    if (val === 'top') {
+      if (scrollTarget === window) window.scrollTo({ top: 0, behavior: 'instant' });
+      else scrollTarget.scrollTop = 0;
+    } else if (val === 'bottom') {
+      if (scrollTarget === window) window.scrollTo({ top: winHeight, behavior: 'instant' });
+      else scrollTarget.scrollTop = scrollTarget.scrollHeight || 0;
     } else {
-      const value = String(request.value ?? '');
-      try { el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' }); } catch (_) {}
-      if (typeof el.focus === 'function') el.focus();
-      if (!el.isConnected) return { status: 'error', code: 'stale', error: 'Target changed or disappeared. Call browser_observe again.' };
-      if (isDisabled(el)) return { status: 'error', error: 'Target is disabled.' };
-      if (el.readOnly || el.hasAttribute('readonly')) return { status: 'error', error: 'Target is read-only.' };
-      const fillError = applyFillValue(el, value, isSelect, selectOption);
-      if (fillError) return { status: 'error', error: fillError };
-      try {
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: value }));
-      } catch (_) {
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+      const n = Number(val);
+      const px = (val !== '' && Number.isFinite(n)) ? n : (val === 'up' ? -300 : 300);
+      if (scrollTarget === window) window.scrollBy({ top: px, behavior: 'instant' });
+      else scrollTarget.scrollTop = (scrollTarget.scrollTop || 0) + px;
     }
-    // A click can navigate immediately; waiting in the page would lose the result.
-    if (request.action === 'fill') await new Promise(resolve => setTimeout(resolve, 80));
-    const after = summary();
-    const urlChanged = before.url !== after.url;
-    // 如果 URL 改变，说明发生了页面跳转，销毁 state；如果只是在当前页填写或点击，保留有效引用支持流水线操作！
-    if (urlChanged) {
-      store.delete(request.page_revision);
-    } else {
-      // 保持引用有效，更新该元素的 signature 避免由于输入内容改变被自身拦截
-      target.signature = signatureOf(el);
-    }
-    const recentErrors = (globalThis.__cdp_bridge_console_logs || [])
-      .filter(item => Date.now() - item.timestamp < 3000)
-      .map(e => e.message || e.reason);
+  };
+  const { action, ref, page_revision: revision } = request;
+  let store, state, target;
+  const snapshot = el => {
+    if (masked(el)) return Boolean(el.value);
+    if (el.tagName === 'SELECT') return `${el.selectedIndex}:${el.value}`;
+    if (['checkbox', 'radio'].includes(el.type)) return el.checked;
+    if (el.isContentEditable) return el.textContent;
+    return isInputLike(el) ? el.value : null;
+  };
+  const remember = record => {
+    record.value = snapshot(record.el);
+    record.version = store.edits.get(record.el) || 0;
+  };
+  const activeElement = () => {
+    let active = document.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    return active;
+  };
+  const changed = (el, record) => {
+    if (!el || !isInputLike(el)) return false;
+    if (store.composing.has(el)) return true;
+    const version = store.edits.get(el) || 0;
+    if (!record) return version > state.version;
+    return version !== record.version || snapshot(el) !== record.value;
+  };
+  const editing = () => {
+    if (changed(target.el, target)) return true;
+    const active = activeElement();
+    if (active && globalThis.__cdpBridgeIsEditing?.(active)) return true;
+    if (!active || active === target.el || !isInputLike(active)) return false;
+    return changed(active, state.editors.get(active));
+  };
+  const observe = () => {
+    const limit = Math.max(1, Math.min(Math.floor(Number(request.limit)) || 80, 150));
+    const all = candidates(limit);
+    const refs = new Map(), editors = new WeakMap();
+    const controls = all.controls.map((el, index) => {
+      const ref = `e${index + 1}`;
+      const control = describe(el, ref);
+      const record = { el, signature: signatureOf(el, control) };
+      remember(record);
+      refs.set(ref, record);
+      if (isInputLike(el)) editors.set(el, record);
+      return control;
+    });
+    const randomBytes = crypto.getRandomValues(new Uint8Array(16));
+    const pageRevision = [...randomBytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    store.set(pageRevision, { url: location.href, expiresAt: Date.now() + lifetimeMs, refs, editors, version: store.version });
+    purgeStates(store);
     return {
-      status: 'success', action: request.action, target_before: targetBefore,
-      target_after: el.isConnected ? describe(el, request.ref) : null,
-      diff: diff(before, after), requires_observe: urlChanged, _before_summary: before,
-      console_errors: recentErrors.length ? recentErrors : undefined
+      status: 'success', page_revision: pageRevision, expires_in_ms: lifetimeMs,
+      url: location.href, title: pageTitle(), controls, total_controls: all.total,
+      truncated: all.total > controls.length
     };
-  } catch (error) {
-    return { status: 'error', error: error.message || String(error), requires_observe: true };
-  }
-  } catch (fatalErr) {
-    return { status: 'error', error: `Internal semantic error: ${fatalErr.message || String(fatalErr)}`, stack: fatalErr.stack };
+  };
+  const fail = (code, error) => ({ status: 'error', code, error, requires_observe: true });
+  const blocked = () => fail('blocked', 'Target is covered or outside the viewport. Observe again after it becomes reachable.');
+  const current = () => target && visible(target.el) && signatureOf(target.el) === target.signature;
+  const guard = (focus = false) => {
+    if (!state || location.href !== state.url || Date.now() > state.expiresAt) {
+      store?.delete(revision);
+      return fail('stale', 'Observation expired or page changed. Call browser_observe again.');
+    }
+    if (!current()) return fail('stale', 'Target changed or disappeared. Call browser_observe again.');
+    if (isDisabled(target.el)) return fail('disabled', 'Target is disabled.');
+    if (action !== 'hover' && action !== 'scroll' && editing()) {
+      return fail('conflict', 'An editor has changed. Confirm the edit and call browser_observe again.');
+    }
+    if (focus && activeElement() !== target.el) return fail('blocked', 'Target could not retain focus.');
+    return null;
+  };
+  // Match one native key sequence, never a blanket grace period for the whole editor.
+  const modifiersOf = event => (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) |
+    (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
+  const expectKey = (el, { key, modifiers }) => {
+    const until = Date.now() + 200;
+    let down = false;
+    globalThis.__cdpBridgeOwnEdit = (node, event) => {
+      if (!event.isTrusted) return false;
+      const matches = node === el && Date.now() <= until && !event.isComposing;
+      if (matches && !down && event.type === 'keydown' && !event.repeat &&
+          event.key === key && modifiersOf(event) === modifiers) {
+        down = true;
+        return true;
+      }
+      delete globalThis.__cdpBridgeOwnEdit;
+      if (!matches || !down || event.type !== 'input') return false;
+      return Boolean(modifiers & 7) || [...key].length > 1 || event.data === key;
+    };
+  };
+  const revalidate = () => {
+    const error = guard(action === 'press');
+    if (error) return error;
+    const pending = target.pending;
+    if (pending?.action !== action || !pending.native) return fail('stale', 'No prepared input.');
+    if (document.hidden && (action === 'click' || action === 'hover')) {
+      return fail('requires_focus', 'Target tab is hidden. Call browser_focus_tab, then browser_observe again.');
+    }
+    const native = pending.native;
+    if (action === 'press') {
+      if (!pointFor(target.el)) return blocked();
+      if (native.key !== String(request.value || 'Enter')) return fail('stale', 'Prepared key changed.');
+      if (request.nativeKey && isInputLike(target.el)) expectKey(target.el, request.nativeKey);
+    } else {
+      // Hover styles may nudge the target. Verify the original point, not a new center.
+      const { x, y } = native;
+      if (x >= innerWidth || y >= innerHeight || !hitAt(target.el, x, y)) return blocked();
+      if (action === 'click') store.click = { el: target.el, pending, until: Date.now() + 500 };
+    }
+    return { status: 'success', _native: native };
+  };
+  const fill = (el, plan) => {
+    // Focus handlers can edit the field, remap options, or tighten constraints.
+    const fresh = prepareFill(el);
+    if (fresh.error) return fresh;
+    if (fresh.selectOption !== plan.selectOption || fresh.optionValue !== plan.optionValue) {
+      return fail('stale', 'Option changed before fill. Call browser_observe again.');
+    }
+    const { value, selectOption } = fresh;
+    const error = applyFillValue(el, value, Boolean(selectOption), selectOption);
+    if (error) return { status: 'error', error };
+    const expected = snapshot(el);
+    try {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: value }));
+    } catch (_) {
+      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    }
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { expected };
+  };
+  const prepareInput = (control, plan) => {
+    const { el } = target;
+    globalThis.__cdpBridgeAvoidHud?.(control.bounds);
+    const invalid = guard();
+    if (invalid) return invalid;
+    const point = pointFor(el);
+    if (!point) return blocked();
+    if (action === 'click' || action === 'hover') return { native: point };
+    el.focus({ preventScroll: true });
+    if (plan) globalThis.__cdpBridgeSpotlight?.(control.bounds);
+    const afterFocus = guard(true);
+    if (afterFocus) return afterFocus;
+    if (!pointFor(el)) return blocked();
+    return plan ? fill(el, plan) : { native: { key: String(request.value || 'Enter') } };
+  };
+  const act = () => {
+    const error = guard();
+    if (error) return error;
+    const { el } = target;
+    const plan = action === 'fill' ? prepareFill(el) : null;
+    if (plan?.error) return plan;
+    const before = summary();
+    if (action !== 'scroll') el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+    const control = describe(el, ref);
+    const prepared = { status: 'success', action, target_before: control, _before_summary: before, _hidden: document.hidden };
+    let pending = {};
+    if (action === 'scroll') {
+      globalThis.__cdpBridgeSpotlight?.(control.bounds);
+      scroll(el);
+    } else {
+      pending = prepareInput(control, plan);
+      if (pending.error) return pending;
+    }
+    target.pending = { action, ...pending };
+    if (pending.native) prepared._native = pending.native;
+    return prepared;
+  };
+  const confirmed = expected => {
+    const { el } = target;
+    // No password copy in the revision, even if finalize never arrives.
+    if (el.type === 'password') return el.value === String(request.value ?? '');
+    return snapshot(el) === expected;
+  };
+  const finalize = () => {
+    const after = summary();
+    const pending = target?.pending;
+    if (target) delete target.pending;
+    const samePage = state?.url === after.url;
+    if (!samePage) store?.delete(revision);
+    const valid = samePage && pending?.action === action && current();
+    const result = { status: 'success', ...after, target_after: valid ? describe(target.el, ref) : null,
+      requires_observe: !valid || Date.now() > state.expiresAt };
+    if (action === 'click' && pending?.hit === 'blocked') {
+      return { ...result, ...fail('blocked', 'Pointer reached a different target. Inspect the page; do not retry automatically.') };
+    }
+    if (action === 'click' && valid && !pending.hit) {
+      return { ...result, ...fail('unverified', 'Click delivery could not be confirmed. Inspect the page before continuing.') };
+    }
+    if (action === 'fill' && (!valid || !confirmed(pending.expected))) {
+      state?.refs.delete(ref);
+      return { ...result, ...fail('unverified', 'Filled value could not be confirmed. Observe the result before continuing.') };
+    }
+    if (!valid) state?.refs.delete(ref);
+    else if (action === 'fill' || action === 'press' || action === 'click') remember(target);
+    return result;
+  };
+
+  try {
+    if (request.method === 'summary') return { status: 'success', ...summary() };
+    store = request.method === 'observe' ? loadStates() : globalThis[stateKey];
+    if (request.method === 'observe') return observe();
+    state = store?.get(revision);
+    target = state?.refs.get(ref);
+    if (!['click', 'fill', 'press', 'scroll', 'hover'].includes(action)) {
+      return fail('invalid', 'action must be click, fill, press, scroll, or hover.');
+    }
+    delete globalThis.__cdpBridgeOwnEdit;
+    if (store) delete store.click;
+    if (request.method === 'finalize') return finalize();
+    if (!request.native) return fail('invalid', 'Native dispatch is required.');
+    if (request.method === 'revalidate') return revalidate();
+    if (request.method === 'act') return act();
+    return fail('invalid', 'Unknown semantic operation.');
+  } catch (_) {
+    return fail('unverified', 'Page operation could not be verified. Observe the result before continuing.');
   }
 }

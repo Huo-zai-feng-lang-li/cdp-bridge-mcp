@@ -1,0 +1,101 @@
+# 最新接续状态 (2026-12-29 19:40)
+
+## 核心进展
+- CDP Bridge MCP 已完成并发、性能、交互和准确性加固。查看 `.agents/CDP-Bridge-可靠性-审计.md`。72 个 Python 与 50 个 Node 测试通过，独立审查已回修。
+- 已按同意执行 1 次扩展重载；合成 A/B 页面查验表单、监控、并发截图、批量命令及状态。自建测试页、主桥与临时静态服务均已释放，未修改 MCP 配置或发布。
+
+## 核心动机与背景
+- 客户端旧代理失联不恢复，既有表单重复点击、只读误写、误提交及批量假成功。修前工作区已含五份未提交修改与一份备份，均保留，未提交。
+
+## 关键设计与实现
+- `src/cdp_bridge/TMWebDriver.py` 单次派发、单调时限、回包隔离及拒连恢复；`server.py` 取消握手、显式路由、等待/回执和图片校验；`simphtml.py` 独立监视器、空值与截断。
+- `src/cdp_bridge/tmwd_cdp_bridge/` 的后台、语义操作、浮标和弹窗脚本已更新。实际 3×24 请求均配对成功；每轮中位 206/222/218 → 78/101/119 ms。
+
+## 待办事项
+- [ ] 本次未替用户重启已运行的旧 Python MCP。让客户端使用 `README.md` 的工作区启动命令并重启对应 MCP 进程，再用 `browser_wait` 的 [] 及含一个失败项的批处理检查版本。
+- [ ] 本次重载后新增的单行批量 tabs.method 空值判错仅跑离线测试；下次正常扩展重载时生效。
+
+## 关键上下文
+- 工作目录：cdp-bridge-mcp-main。离线命令见 `README.md` 的离线回归章节；合成页为 `tests/fixture.html`。不要重放已有副作用但结果不明的命令。
+---
+
+## 追加：真机全维度压测记录（2026-12-29 22:20）
+- 方式：本地 127.0.0.1 临时合成站点（表单/Shadow DOM/大 DOM/慢接口），3 个独立测试标签页；另用进程内直接并发调用工作区 `server.py` 做真并发（宿主 Promise.all 会被串行化）。测试结束后已关闭全部测试页、停止临时 HTTP 服务并删除 `.tmp-stress`，用户原 2 个标签页已恢复。
+- 通过项：离线 Python 72/72、Node 50/50；真并发同标签 32/32（总耗时 188ms，p50 128ms）、跨标签 48/48（280ms）、同标签并发批处理 10×20 全对（220ms）；超时 16s 慢任务后迟到回包未污染后续请求；300 次混合长跑 300/300（p50 63ms，p95 94ms）；表单防误写（只读/禁用/非法数字/maxLength）全部正确拦截；不存在元素 ref 正确返回 stale；12 路并发截图均成功且 PNG 校验通过；真实未捕获异常与 unhandledrejection 可被 `browser_console_messages` 捕获（各 2 条）。
+- 发现的问题（未改码，仅取证）：
+  1. `browser_save_image` 在 `mkdir(default_dir)` 先于 output_path 判断执行（server.py:548-550）：默认目录不可创建时，即使传了合法的绝对 output_path 也报错失败（实测 WinError 5/183）。宿主当前 MCP 工作目录使 default_dir 落在无权限的 `C:\Users\Administrator\.dsh\profiles\desktop\cdp_bridge_screenshots`，导致宿主内 `browser_save_image` 必败。
+  2. `browser_act` 的 `fill` 不支持 `<select>` 下拉框（semantic.js:291-294 返回 `Target cannot be filled.`）。
+  3. `browser_execute_js` 默认 `no_monitor=false` 固定 `time.sleep(1)`（simphtml.py:915）+ 前后两次全量 DOM 抓取与签名，单次约 1.26s；`no_monitor=true` 中位约 63ms。且 monitor 临时监视器每 450ms 全文档扫描。
+  4. `simphtml.py` 注入的 `optHTML` 中 `nodeInfo = new WeakMap()` 全脚本只有 `.get` 没有任何 `.set`，导致 `analyzeNode` 第 152 行恒提前 return，DOM 区域分析/剪枝与弹层上提逻辑完全失效（大 DOM 页 12,000+ 节点扫描约 615ms、输出 8KB 截断内容但保留的是开头而非关键区）。
+  5. 扩展 `background.js` 稳定性隐患：`debuggerChains` 一旦内部 `chrome.debugger.attach/sendCommand` 永久挂起则该 tab 锁链永不复位（handleCDP 外层 5s race 不能解开链）；`runBatch` 内 debugger 命令无单项超时、持多 tab 锁；`executeJsInTab` 对死循环 JS 无超时且 `chrome.tabs.onCreated` 监听器要等 Promise 结束才移除（若页面主线程卡死则监听器与注入均悬挂）。
+  6. 返回值序列化：顶层 `123n` 返回 `null`（循环引用会返回 '[无法序列化: ...]' 字符串并标 success）；`select` 下拉、顶层 BigInt 等边界需在文档写明。
+- 更正说明：后续在已加载的 http 页面上复测，当前客户端 MCP 的 `browser_wait` 对 `[]` 和 `{}` 均返回 success（74ms/66ms）；此前 `[]` 超时发生在 `about:blank`（扩展无权访问）或 0.4s 极短预算（快照开销吃掉预算导致首次探测 TimeoutError）场景，不能据此判定客户端运行的是旧版 Python。
+
+### 追加：E2E 复现 + 最小修复交付（2026-12-29 23:40）
+- 修前 E2E 实锤：① `browser_save_image` 在 default_dir 不可写时对合法绝对 output_path 返回 error（宿主 WinError 5 / 受控复现 WinError 183）；② 原生 `<select>` 被 `browser_observe` 识别为 combobox 但 `fill` 返回 `Target cannot be filled.` 且不改值不发事件；③ `browser_new_tab` 后立刻 `browser_wait(switch_tab_id=新ID)` 立即报 `Tab ... not found or disconnected`，不等待会话注册。
+- 改动（仅 4 文件，未 commit）：
+  - `src/cdp_bridge/server.py`：`browser_save_image` 仅在 output_path 为空或相对路径时创建 default_dir，绝对路径完全不碰 default_dir；新增 `_select_tab_when_ready` 使 `browser_wait` 在 timeout 预算内轮询等待新标签注册，超时仍报原错误，`timeout=0` 保持单次探测；`browser_act` docstring 注明 `<select>` 支持 option value 或 label。
+  - `src/cdp_bridge/tmwd_cdp_bridge/semantic.js`：新增函数内 `isOptionDisabled`/`matchSelectOption`，`fill` 支持原生单选 `<select>`（优先精确 value，回退规范化 label；拒绝 multiple、无匹配、label 歧义、禁用 option/optgroup 且不改 DOM 不发事件；选中按 index 写 selectedIndex 并派发冒泡 input/change，复用公共收尾与 revision 更新）。
+  - 测试：`tests/test_server.py` 新增 6 例，`tests/semantic.test.js` 新增 10 例。
+- 验证：Python 78/78、Node 60/60（共 138/138 独立复跑通过）；真机 Chrome 重载扩展后 `<select>` 端到端 9/9 通过；另起 Streamable HTTP 真 MCP 服务跑协议级 E2E：`save_image` 在 default_dir 不可写时绝对路径/目录保存成功且字节与截图一致、父目录缺失报 error 不落盘、相对/空路径自动建目录正常；新建标签立刻 `browser_wait` 562ms 成功；`<select>` 经 MCP 全链路填充成功。
+- 生效状态与遗留：扩展已在当前 Chrome 重载，`<select>` fill 立即生效；`server.py` 改动已在独立新 MCP 进程验证，但当前 DSH 已挂载的旧 Python MCP 进程内存里仍是旧代码，需重启对应 MCP/会话才会加载 `save_image` 和 `browser_wait` 修复。临时测试页、本地 HTTP/MCP 进程、`.tmp-e2e-verify` 均已清理。
+
+## 追加：跨会话全维度压测（2026-12-29 23:42 ~ 2026-12-30 10:43）
+- 完整证据与评分见 `.agents/CDP-全维度压测报告-20261230.md`。本轮**未改任何 `src/`、`tests/` 源码**，原有 4 个未提交修改与备份保持原样。
+- 离线基线：干净串行 Python 78/78、Node 60/60（共 138/138）。`test_wait_cannot_switch_tabs_or_start_a_late_probe` 在 CPU 争抢下偶发失败；真机 `browser_wait(timeout=0.01)` 30 次有 4 次 `attempts:0`（`server.py:426-437` 预算在 `_snapshot` 阶段耗尽）。
+- 关键宿主状态变化：宿主旧 MCP 进程在 8MB `execute_js` 返回值压力下于 23:55 左右退出（它同时持有 18765/18766 主桥）。官方 Python stdio 客户端压同一 `server.py` 的 5/6/7/8/12MB 全部成功、HTTP 8/16MB 成功，说明 8MB 断连来自 DSH 侧 stdio 客户端传输处理而非桥本身。DSH 随后自动重拉新 MCP（PID 37796），当前宿主 MCP **已加载工作区最新 `server.py`**（`save_image` 绝对路径与 `browser_wait` 新标签等待均已实测生效），扩展也已重载最新代码。
+- 新发现最高优先级问题（未修，待用户确认）：① `simphtml.py:20` `browser_scan` HTML 模式泄露 password 值；② `background.js:501-513` 严格 CSP 页外层 `eval` 被拒后不带 `csp:true`，`execute_js`/`scan`/`wait`/`network`/`console`/`batch(js)` 全失效；③ `handleCDP` 5s 超时假取消毒化 `debuggerChains`（12s Promise 故障注入：5.03s 超时后 5.51s 发 `1+1` 又超时，普通 JS 同时 63ms 正常）；④ `navigate` 对慢页/不可达地址提前报 `success`、Hash 双 `hashchange`/`popstate`；⑤ 单行 `await a(); b()` 在 `_air` 回退被补 `return` 吞掉 `b()`；⑥ `fill` 对 date/time/color/range/email/url 非法值静默清洗仍报 success；`act` `scroll` 对按钮 ref 滚不动 window；⑦ 多 HTTP 会话并发 `switch_tab` 后不传 `tab_id` 实测 50% 读错标签，显式传 ID 0 错。
+- 清理与收尾状态：测试 HTTP 服务（127.0.0.1:59912）及其子进程已停止并验证端口关闭；压测中产生的 `about:blank`/`data:` 特殊标签已单独关闭；收尾核对时 Chrome 进程数为 0（非测试主动退出浏览器），所有自属测试标签均已随浏览器不存在；`.tmp-cdp-stress/` 已删除。主桥 Python 进程保留给用户正常 DSH 使用。
+
+
+
+## 追加：P0 + 核心 P1 修复与闭环测试完成（2026-12-30 11:15）
+- 用户确认范围：修 P0（密码泄露、CSP 回退、CDP 超时锁毒化）+ 核心 P1（navigate/hash、new_tab 默认与协议边界、execute_js 字面量与单行 await、fill 回滚校验、scroll 目标、wait 语法快速失败与 attempts>=1）；不改状态枚举/isError；保留原有未提交改动。Chrome 授权拉起并保留开着。
+- 改动文件：`src/cdp_bridge/simphtml.py`、`server.py`、`TMWebDriver.py`、`tmwd_cdp_bridge/background.js`、`tmwd_cdp_bridge/semantic.js`；测试 `tests/test_server.py`、`test_scan.py`、`test_bridge_integration.py`、`background.test.js`、`semantic.test.js` 及新增 `tests/test_blank_route.py`；文档 `README.md`、`doc/README_EN.md` 及 `.agents/CDP-全维度压测报告-20261230.md`（新增第 10 节闭环报告，并更正了把豆包浏览器进程误当第三方接入的归因）。
+- 验证结果：离线 Python 87/87、Node 75/75（合计 162/162）；最终扩展重载后真机 Streamable HTTP MCP 协议闭环 **32/32 全过**（17 工具全覆盖，严格 CSP 8/8、密码 0 泄露、CDP 超时后快 CDP 147ms 成功、Hash 事件各 1、fill 回滚与 scroll 目标全对）。
+- 浏览器真相与现场：用户浏览器为豆包桌面浏览器（Chromium，`D:\Doubao\app\Doubao.exe`，非 chrome.exe 进程名）。按约定豆包保留开着，当前窗口内只有用户最初 **2 个原标签页**，测试标签与测试服务（旧 59912、新 25835）均已关闭释放，`.tmp-e2e-fix` / `.tmp-fix-work` 临时目录已删除。
+- **生效状态（重要）**：扩展 JS 已重载生效；**宿主当前 Python MCP 进程（PID 37796）内存仍是本轮修复前的旧 `server.py`/`simphtml.py`/`TMWebDriver.py`**——宿主直接调用 `mcp__cdp-bridge__*` 需重启该 MCP 进程/会话才能吃到 Python 侧修复与主桥干净 `/blank`（未擅自杀宿主 MCP 进程，重启前默认 `/blank` 走旧主桥 404 但仍是可注入 `http://` 页面，已实测可用）。
+- 未修已知项（超出本次选定范围）：status 枚举统一与 `isError` 语义、大返回截断护栏与截图 Image 块、`console_messages` 抓普通 `console.error`、`network_requests` HTTP 状态码、`nodeInfo` WeakMap 剪枝、多客户端默认标签原子绑定（已用文档强调必须显式传 `tab_id`）。
+
+## 追加：全部闭环（剩余项修复）验证进展（2026-12-30，宿主 MCP 重启前暂停点）
+- 已在工作区 `src/` 实现剩余项（未改用户原有历史改动之外的无关逻辑）：统一 `status`（success/error/timeout/partial）并在非 success 时返回 `CallToolResult(isError=True)`（文本 JSON 与 structuredContent 保持兼容）；按 MCP `ServerSession` 通过 `ContextVar` 隔离默认标签；`execute_js` 增 `max_chars`（默认 10 万、上限 50 万）；`browser_screenshot` 默认返回 `ImageContent` 图片块+精简 JSON（可选 `include_base64`、`save_path`），`save_image` 无 base64 时给明确提示；`disable_dialogs.js` 抓 `console.error`（保留原 rejection 不读 stack 的安全约束）、累计 `total_errors`、Resource Timing 缓冲扩到 2000，`act.console_errors` 改由后台从主世界读取；`network_requests` 带 `responseStatus` 状态码与主文档 navigation 项；`simphtml.py` `nodeInfo.set(clone, info)` 恢复区域/遮挡分析并清除 JS 内调试 `console.log`（保留弹窗上提及 `data-mark` 清理）。
+- 验证：离线 Python 93/93、Node 77/77（共 170/170，`git diff --check` 干净）；独立 `src/` Streamable HTTP MCP + 真机豆包浏览器全量闭环 E2E **11/11 全过**（状态/isError、10 万字符截断、ImageContent PNG 解码与 `save_path` 与 `save_image` 回传、console.error 三类捕获与 `total_errors`>60、`act.console_errors`、404/200 状态码与 300 条缓冲（用中性参数 `item=`，注意本机浏览器过滤规则会隐藏 URL 含 `buf-`/`probe` 的 Resource Timing 条目）、`/overlay` 遮挡层剔除与弹窗保留、4 个 MCP 会话 80 并发默认标签 0 串台、CSP 等旧项回归）。
+- **尚未执行**：宿主 MCP（PID 37796）尚未重启（用户随后提出人机共存问题，暂停未擅自杀宿主进程）；新测试文件 `tests/_helpers.py` 已加入，扩展已重载最新 JS，Python 侧与 `isError`/图片块在宿主生效仍需重启宿主 MCP。测试服务与 `.tmp-closure` 已在本次收尾清理。
+
+## 追加补充：宿主重启完成状态（如后续会话看到本行表示已重启）
+## 追加：代码已提交（2026-12-30，用户自行稍后重启 DSH）
+- 提交 `7d26918` `fix: 修复 CDP Bridge 安全、CSP 兼容、交互假成功与超时稳定性`（15 个源码/测试/README 文件，含新增 `tests/_helpers.py`、`tests/test_blank_route.py`）；提交 `18ed493` `chore: 移除仓库内历史发布 zip 压缩包`（4 个 zip 删除）。未 push。
+- 提交前离线回归 Python 93/93、Node 77/77（170/170）通过，`git diff --check` 干净。提交后 tracked 工作区干净，仅 `.agents/` 下 3 个本地 Markdown（handoff 与报告）有意保持未跟踪未提交。
+- 宿主 MCP 未由本代理重启（用户选择稍后自行重启 DSH）；DSH 重启后 Python MCP 会从工作区 `src/` 加载全部新代码（含 `/blank` 主桥路由、导航就绪、密码剥离、isError 与 ImageContent 截图等），浏览器内扩展已是最终 JS。宿主验收标志：`browser_get_tabs` 返回 JSON 含 `"status":"success"`，默认 `browser_new_tab()` 打开 `http://127.0.0.1:18766/blank` 且可立即执行 JS。
+
+## 追加：版本升级至 0.1.31 并已推送（2026-12-30）
+- 提交 `90da20c` `chore: 版本升级至 0.1.31`，改动 4 个文件 8 处：`pyproject.toml`、`src/cdp_bridge/tmwd_cdp_bridge/manifest.json`、`README.md`、`doc/README_EN.md`（范围与上次 0.1.30 升版一致）。`uv.lock` 内 `cdp-bridge` 仍为 0.1.8，历次升版均未同步，本次未动。
+- 校验：`git diff --check` 干净；manifest 与 pyproject 解析出的版本均为 0.1.31；四个文件无残留 0.1.30。仅版本字符串改动，未跑全量测试。
+- 已推送：`git ls-remote origin refs/heads/main` 实测指向 `90da20c`，本地与远端一致。远端无 tag，本次未建 tag、未发 Release。
+- `.agents/` 仍保持未跟踪、未提交。
+
+## 追加：全仓质量审计（2026-12-30 13:58，只读报告，未改任何源码）
+- 子代理 4 路并发深审全部被 deepseek-official 429 限流打断，按 AGENTS.md 降级为主代理亲自通读全部源码（server.py 919 / TMWebDriver.py 553 / simphtml.py 941 / background.js 753 / semantic.js 517 / content.js 172 / 外围 JS 与 manifest / tests 全部 10 文件）。
+- 基线：Node 77/77 通过；Python 92/93，唯一失败 `test_screenshot_save_path_writes_real_png_and_returns_image_block` 是本 DSH 沙箱拒绝测试进程在 tempfile 目录写文件（Errno 13，已单独复现确认），非代码问题。
+- 最高优先级发现（未修，待用户确认）：① content.js:142-171 的 TID DOM 命令通道让任意网页可跨标签执行 JS/CDP/关标签/导航并读回结果（TID 在公开源码中，当前 Python 桥链路完全不使用该通道）；② simphtml.py:322 尾部裸 optHTML() 使每次 scan/监控快照把整页 DOM 复制跑两遍（延迟约 2 倍，删一行即减半）。
+- 其他 Should fix：execute_js 硬 15s 无参数、navigate 对重定向 10s 后误报失败、management/contentSettings 无鉴权暴露、executeJsInTab 死循环悬挂、TokenManager.cleanup_expired 无调用、README isError/status 文档漂移。Nice：start_temp_monitor 死代码、git 内 backup 目录 8 文件、根目录遗留 _img_capability_test.png、uv.lock 0.1.8 不同步、activeTab/declarativeNetRequest 冗余权限。
+## 追加：审计两大问题实测坐实并修复（2026-12-30 14:15）
+- 用户要求先实测再修。实测证据：① 漏洞复现——在测试标签页用页面自身 JS（无扩展权限）创建 TID 元素发 {cmd:'tabs',method:'list'}，拿回全部标签页 id/url/title/active/windowId（含用户另 2 个真实标签页），再发 CDP Runtime.evaluate 拿回 42，证明任意网页可跨标签执行命令；② 性能——7506 节点合成 DOM 上按扩展真实执行路径（AsyncFunction）实测：当前代码 optHTML 被调 2 次、整段 585ms，删尾调用后 1 次、137ms，输出 html_len 完全一致。
+- 修复（4 文件，未提交）：content.js 删除 142-171 行 TID 命令通道（保留浮标）；config.js 删 TID 常量；simphtml.py 删 js_optHTML 尾部裸 optHTML()；sop/tmwebdriver_sop.md 更正两处过时 TID 描述。
+- 验证闭环：离线 Node 77/77、Python 92/93（唯一失败仍为沙箱拒绝测试写临时文件的既有环境问题）；扩展重载后同一攻击脚本 4 秒无响应（通道封死）；重载后 observe/导航/关标签全部正常；测试标签页已关闭，用户原标签页未动。
+- 生效状态：扩展 JS 已重载生效；simphtml.py 的 scan 提速需重启宿主 Python MCP 进程（当前内存仍是旧代码）后生效。
+
+## 追加：重新开发交接文档已生成（2026-12-30 14:25）
+- 用户决定让其他 Agent 会话重新开发本项目。已把本会话的全部疑问（多会话并发、人机共存、虚拟桌面澄清、页面操作提醒、同页签多 Agent）、已核实现状、审计发现的技术问题、性能/测试基线、以及 5 个待用户拍板的开放问题整理为 `.agents/重新开发-疑问与需求梳理.md`，可直接作为重新开发的输入。
+
+## 追加：CDP Bridge 操作体验和性能复验（2026-12-30 14:55）
+- 详见 `.agents/CDP-Bridge-交互性能-审计.md`。只改评测文档，未动业务实现和原暂存区。单个合成页已关闭；人工接管时停测，经用户手动恢复确认后继续。
+- 表单、5 类误写保护和暂停恢复通过；语义点击可点穿遮罩，悬停、Tab、按钮 Enter、输入回滚有假成功，同页改值可被覆盖，异步跳转回执矛盾，浮标按钮混入，长列表固定按钮 0/12 被列出。建议优先修点击命中、编辑冲突和最终状态校验。
+- 前台小页中位：观察 46ms，点击默认/零等待 352/49ms，JS 监控开/关 1290/65ms。后台零等待填写 993ms（5 次）。Node 73/73；Python 缺 bs4，截图落盘测试另有权限错误，未全通过。
+
+## 追加：DSH cdp-bridge MCP 断连根因与修复（2026-12-30 17:24）
+- 现象：DSH 内 cdp-bridge MCP 报 `server is disconnected`；无 cdp_bridge Python 进程，18765/18766 无监听（context7 等其他 MCP 正常，单点故障）。
+- 根因：DSH 的 cdp-bridge MCP 启动配置（`~/.dsh/profiles/desktop/cordis.patch.yml` 的 mcp-server-cdp-bridge 条目）为 `<workspace>\.venv\Scripts\python.exe -m cdp_bridge`，且进程 cwd 是 profile 目录；而 cdp_bridge 从未安装进 venv（源码在工作区 `src/`，venv site-packages 无该包），`python -m cdp_bridge` 任何 cwd 下都报 `ModuleNotFoundError`，进程秒退 → MCP 客户端断连。此前 handoff 待办“让客户端使用 README 工作区启动命令”未落地，且 README 命令（`sys.path.insert(0,'src')` 相对路径）在 DSH 的 profile cwd 下同样失效。
+- 修复（最小改动，仅 1 个新增文件）：写入 `.venv\Lib\site-packages\cdp_bridge_workspace_src.pth`（内容一行：工作区 `src` 绝对路径），使 `python -m cdp_bridge` 在任意 cwd 可导入且始终跟随工作区源码（等效 editable install）。未改 DSH 配置、未改 src 代码。曾尝试 `uv pip install -e .` 被 `D:\uv\cache` ACL 拒绝访问而弃用（缓存临时目录也已清理）。
+- 验证：profile cwd 下 `import cdp_bridge` 成功（模块落在 src/）；按 DSH 原命令 `python -m cdp_bridge` 进程存活（驱动惰性初始化，首次工具调用才起 18765 监听，属设计行为）；DSH 重启后 cdp-bridge MCP 恢复连通，`browser_get_tabs` 返回 success 与 5 个真实标签页，端到端闭环。测试用临时进程/文件（tmp_smoke.ps1、.uv-cache-tmp）已删。
+- 注意：现存多个 `python -m cdp_bridge` 进程（1 主桥 + 3 远程代理）符合 README“多客户端共用主桥”设计；若需收敛可全部重启 DSH 会话。

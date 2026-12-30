@@ -1,6 +1,6 @@
 // background.js - CDP Bridge
 try { importScripts('config.js'); } catch (_) {}
-importScripts('semantic.js');
+importScripts('semantic.js', 'native-input.js', 'semantic-dispatch.js');
 
 const DEFAULT_BRIDGE_CONFIG = {
   bridgeHost: typeof DEFAULT_BRIDGE_HOST !== 'undefined' ? DEFAULT_BRIDGE_HOST : '127.0.0.1',
@@ -11,6 +11,64 @@ let bridgeConfig = { ...DEFAULT_BRIDGE_CONFIG };
 let bridgeWsUrl = buildWsUrl(bridgeConfig);
 let connecting = false;
 const extensionTabIds = new Set();
+const pausedTabs = new Set();
+const activeTabOps = new Map();
+// Display only: null while busy, otherwise the pending removal timer.
+const badgeTabs = new Map();
+const BADGE_HOLD_MS = 1500;
+let badgeText;
+
+function updateActivityBadge() {
+  const count = badgeTabs.size;
+  const paused = pausedTabs.size > 0;
+  const text = (count ? String(count) : '') + (paused ? 'Ⅱ' : '');
+  if (text === badgeText) return;
+  badgeText = text;
+  try {
+    chrome.action?.setBadgeText?.({ text })?.catch(() => {});
+    if (text) chrome.action?.setBadgeBackgroundColor?.({ color: paused ? '#A23C14' : '#14664C' })?.catch(() => {});
+  } catch (_) {}
+}
+
+function removeBadgeTab(id) {
+  clearTimeout(badgeTabs.get(id));
+  badgeTabs.delete(id);
+  updateActivityBadge();
+}
+
+function reloadExtension() {
+  for (const timer of badgeTabs.values()) clearTimeout(timer);
+  badgeTabs.clear();
+  updateActivityBadge();
+  chrome.runtime.reload();
+}
+
+function notifyTabHud(tabId, payload) {
+  const id = Number(tabId);
+  if (!Number.isInteger(id) || id <= 0) return;
+  if (payload.phase === 'start' || payload.phase === 'end') {
+    const delta = payload.phase === 'start' ? 1 : -1;
+    const activeCount = Math.max(0, (activeTabOps.get(id) || 0) + delta);
+    if (activeCount) {
+      activeTabOps.set(id, activeCount);
+      clearTimeout(badgeTabs.get(id));
+      badgeTabs.set(id, null);
+      updateActivityBadge();
+    } else if (activeTabOps.delete(id)) {
+      badgeTabs.set(id, setTimeout(() => removeBadgeTab(id), BADGE_HOLD_MS));
+    }
+    payload = { ...payload, activeCount };
+  }
+  try {
+    const p = chrome.tabs?.sendMessage?.(id, { type: 'cdp_bridge_hud', ...payload }, { frameId: 0 });
+    return p?.catch?.(() => {});
+  } catch (_) {}
+}
+
+function pausedErrorResponse(tabId) {
+  notifyTabHud(tabId, { paused: true });
+  return { ok: false, error: 'Tab is paused by user (human takeover active)' };
+}
 
 async function loadBridgeConfig() {
   bridgeConfig = await chrome.storage.local.get(DEFAULT_BRIDGE_CONFIG);
@@ -63,25 +121,53 @@ async function handleExtMessage(msg, sender) {
     return { ok: true, data: bridgeConfig };
   }
 
+  if (msg.cmd === 'hud_pause_get') {
+    const tabId = Number(msg.tabId === undefined ? sender?.tab?.id : msg.tabId);
+    return { ok: true, data: { paused: pausedTabs.has(tabId) } };
+  }
+  if (msg.cmd === 'hud_pause_set') {
+    const tabId = Number(msg.tabId === undefined ? sender?.tab?.id : msg.tabId);
+    if (!Number.isInteger(tabId) || tabId <= 0) return { ok: false, error: 'No valid tabId provided' };
+    const source = sender?.tab?.id;
+    const fromPopup = sender?.id && sender.id === chrome.runtime.id && !sender.tab;
+    if (!fromPopup && source !== tabId) return { ok: false, error: 'Only the local takeover controls can change pause state' };
+    if (typeof msg.paused !== 'boolean') return { ok: false, error: 'Missing pause state' };
+    const paused = msg.paused;
+    if (paused) pausedTabs.add(tabId);
+    else pausedTabs.delete(tabId);
+    updateActivityBadge();
+    notifyTabHud(tabId, { paused });
+    return { ok: true, data: { paused } };
+  }
+
   // 业务事件
 
   if (msg.cmd === 'semantic') return await handleSemantic(msg, sender);
   if (msg.cmd === 'cdp') return await handleCDP(msg, sender);
   if (msg.cmd === 'batch') return await handleBatch(msg, sender);
   if (msg.cmd === 'reload') {
-    setTimeout(() => { try { chrome.runtime.reload(); } catch (_) {} }, 100);
+    setTimeout(() => { try { reloadExtension(); } catch (_) {} }, 100);
     return { ok: true, data: 'reloading extension' };
   }
   if (msg.cmd === 'tabs') {
+    const targetId = Number(msg.tabId);
+    if (['switch', 'navigate', 'close', 'remove'].includes(msg.method) && pausedTabs.has(targetId)) {
+      return pausedErrorResponse(targetId);
+    }
     try {
       if (msg.method === 'switch') {
         const tab = await chrome.tabs.update(msg.tabId, { active: true });
         await chrome.windows.update(tab.windowId, { focused: true });
         return { ok: true };
       } else if (msg.method === 'navigate') {
-        // chrome.tabs.update 原生处理 hash 与原生 hashchange/popstate，不再注入合成事件避免双触发。
-        const tab = await chrome.tabs.update(Number(msg.tabId), { url: msg.url });
-        return { ok: true, data: { id: tab.id, url: tab.url || msg.url } };
+        notifyTabHud(targetId, { phase: 'start', label: 'AI 正在跳转页面…' });
+        try {
+          // chrome.tabs.update 原生处理 hash 与原生 hashchange/popstate，不再注入合成事件避免双触发。
+          const tab = await chrome.tabs.update(targetId, { url: msg.url });
+          return { ok: true, data: { id: tab.id, url: tab.url || msg.url } };
+        } finally {
+          notifyTabHud(targetId, { phase: 'end' });
+        }
       } else if (msg.method === 'create') {
         await loadBridgeConfig();
         const targetUrl = msg.url || `http://${bridgeConfig.bridgeHost || '127.0.0.1'}:${Number(bridgeConfig.bridgePort || 18765) + 1}/blank`;
@@ -89,13 +175,13 @@ async function handleExtMessage(msg, sender) {
         if (targetUrl === 'about:blank' && Number.isInteger(tab.id)) extensionTabIds.add(tab.id);
         // 同一 WebSocket 上先发 tabs_update（含 pendingUrl），再回 result，调用方拿到 id 即已注册会话。
         await sendTabsUpdate();
-        return { ok: true, data: { id: tab.id, url: tab.url || targetUrl } };
+        return { ok: true, data: { id: tab.id, url: tab.url || targetUrl, title: pageTitle(tab) } };
       } else if (msg.method === 'close' || msg.method === 'remove') {
         await chrome.tabs.remove(Number(msg.tabId));
         return { ok: true, data: { closed_tab_id: msg.tabId } };
       } else {
         const tabs = (await chrome.tabs.query({})).filter(t => isScriptableTab(t));
-        const data = tabs.map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId }));
+        const data = tabs.map(t => ({ id: t.id, url: t.url, title: pageTitle(t), active: t.active, windowId: t.windowId }));
         return { ok: true, data };
       }
     } catch (e) { return { ok: false, error: e.message }; }
@@ -141,88 +227,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
-async function handleSemantic(msg, sender) {
-  const tabId = Number(msg.tabId === undefined ? sender?.tab?.id : msg.tabId);
-  if (!Number.isInteger(tabId) || tabId <= 0) return { ok: false, error: 'No valid tabId provided' };
-  try {
-    const result = await chrome.scripting.executeScript({
-      target: { tabId },
-      world: 'ISOLATED',
-      func: semanticPageOperation,
-      args: [{
-        method: msg.method,
-        limit: msg.limit,
-        ref: msg.ref,
-        page_revision: msg.page_revision,
-        action: msg.action,
-        value: msg.value
-      }]
-    });
-    const data = result[0]?.result;
-    if (!data) return { ok: false, error: 'No response from page' };
-    if (msg.method === 'act' && data.status === 'success' && data._before_summary) {
-      const before = data._before_summary;
-      const requestedWaitMs = msg.wait_ms === undefined || msg.wait_ms === null ? 300 : Number(msg.wait_ms);
-      const waitMs = Number.isFinite(requestedWaitMs) ? Math.max(0, Math.min(requestedWaitMs, 5000)) : 300;
-      await new Promise(resolve => setTimeout(resolve, waitMs));
-      let summaryTimeoutId;
-      let afterResult;
-      try {
-        afterResult = await Promise.race([
-          chrome.scripting.executeScript({
-            target: { tabId }, world: 'ISOLATED', func: semanticPageOperation,
-            args: [{ method: 'summary' }]
-          }).catch(() => null),
-          new Promise(resolve => {
-            summaryTimeoutId = setTimeout(() => resolve(null), 2000);
-          })
-        ]);
-      } finally {
-        clearTimeout(summaryTimeoutId);
-      }
-      const after = afterResult?.[0]?.result;
-      if (after?.status === 'success') {
-        const beforeLines = new Set(before.lines);
-        const afterLines = new Set(after.lines);
-        data.diff = {
-          url_changed: before.url !== after.url,
-          title_changed: before.title !== after.title,
-          added_text: after.lines.filter(line => !beforeLines.has(line)).slice(0, 10),
-          removed_text: before.lines.filter(line => !afterLines.has(line)).slice(0, 10)
-        };
-        data.url_after = after.url;
-      } else {
-        try {
-          const tab = await chrome.tabs.get(tabId);
-          data.diff.url_changed = before.url !== tab.url;
-          data.url_after = tab.url;
-        } catch (_) {}
-      }
-      delete data._before_summary;
-    }
-    if (msg.method === 'act') {
-      try {
-        const logRes = await chrome.scripting.executeScript({
-          target: { tabId }, world: 'MAIN',
-          func: () => { try { return (window.__cdp_bridge_console_logs || []).slice(-10); } catch (_) { return []; } }
-        });
-        const logs = Array.isArray(logRes?.[0]?.result) ? logRes[0].result : [];
-        const recent = logs.filter(item => Date.now() - (item?.timestamp || 0) < 5000).map(item => item?.message || item?.reason).filter(Boolean).slice(-5);
-        data.console_errors = recent.length ? recent : undefined;
-      } catch (_) {}
-    }
-    data.tab_id = String(tabId);
-    return { ok: true, data };
-  } catch (e) {
-    return { ok: false, error: e.message || String(e) };
-  }
+function isBatchRead(command) {
+  return command?.cmd === 'tabs' || (command?.cmd === 'semantic' && command.method === 'observe');
 }
 
 async function handleBatch(msg, sender) {
-  const cdpTabIds = (msg.commands || [])
-    .filter(c => c && (c.cmd === 'cdp' || c.cmd === 'js' || c.cmd === 'execute_js'))
-    .map(c => resolveBatchTabId(c, msg, sender));
-  return withDebuggerLocks(cdpTabIds, () => runBatch(msg, sender));
+  const commands = msg.commands || [];
+  const tabOf = command => resolveBatchTabId(command, msg, sender);
+  const valid = id => Number.isInteger(id) && id > 0;
+  const writeIds = commands.filter(c => !isBatchRead(c)).map(tabOf).filter(valid);
+  const paused = writeIds.find(id => pausedTabs.has(id));
+  if (paused) return pausedErrorResponse(paused);
+  const ids = new Set(commands.map(tabOf).filter(valid));
+  const budgetMs = Number(msg.budgetMs);
+  const deadline = Date.now() + (Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : BATCH_DEFAULT_BUDGET_MS);
+  for (const id of ids) notifyTabHud(id, { phase: 'start', label: 'AI 正在批量操作…' });
+  try {
+    return await withDebuggerLocks(writeIds, () => runBatch(msg, sender, deadline));
+  } finally {
+    for (const id of ids) notifyTabHud(id, { phase: 'end' });
+  }
 }
 
 function resolveBatchTabId(command, msg, sender) {
@@ -234,11 +258,9 @@ function resolveBatchTabId(command, msg, sender) {
 const CDP_EXEC_TIMEOUT_MS = 10000;
 const BATCH_DEFAULT_BUDGET_MS = 20000;
 
-async function runBatch(msg, sender) {
+async function runBatch(msg, sender, deadline) {
   const R = [];
   let attached = null;
-  const budgetMs = Number.isFinite(Number(msg.budgetMs)) && Number(msg.budgetMs) > 0 ? Number(msg.budgetMs) : BATCH_DEFAULT_BUDGET_MS;
-  const deadline = Date.now() + budgetMs;
   const resolve$N = (params) => JSON.parse(JSON.stringify(params || {}).replace(/"\$(\d+)\.([^"]+)"/g,
     (_, i, path) => { let v = R[+i]; for (const k of path.split('.')) v = v[k]; return JSON.stringify(v); }));
   try {
@@ -246,15 +268,16 @@ async function runBatch(msg, sender) {
       if (!c || typeof c !== 'object') { R.push({ ok: false, error: 'invalid batch command' }); continue; }
       if (Date.now() >= deadline) { R.push({ ok: false, error: 'Batch deadline exceeded before command' }); continue; }
       if (c.tabId === undefined && msg.tabId !== undefined) c.tabId = msg.tabId;
+      const tabId = resolveBatchTabId(c, msg, sender);
+      if (!isBatchRead(c) && pausedTabs.has(tabId)) { R.push(pausedErrorResponse(tabId)); continue; }
       if (c.cmd === 'tabs') {
         if (c.method !== undefined && c.method !== 'list' && c.method !== 'query') {
           R.push({ ok: false, error: 'unsupported tabs method in batch: ' + c.method });
           continue;
         }
         const tabs = (await chrome.tabs.query({})).filter(t => isScriptableTab(t));
-        R.push({ ok: true, data: tabs.map(t => ({ id: t.id, url: t.url || t.pendingUrl, title: t.title, active: t.active, windowId: t.windowId })) });
+        R.push({ ok: true, data: tabs.map(t => ({ id: t.id, url: t.url || t.pendingUrl, title: pageTitle(t), active: t.active, windowId: t.windowId })) });
       } else if (c.cmd === 'cdp') {
-        const tabId = resolveBatchTabId(c, msg, sender);
         if (!tabId) {
           R.push({ ok: false, error: 'no tabId for cdp command' });
           continue;
@@ -269,6 +292,8 @@ async function runBatch(msg, sender) {
             continue;
           }
         }
+        if (pausedTabs.has(tabId)) { R.push(pausedErrorResponse(tabId)); continue; }
+        if (Date.now() >= deadline) { R.push({ ok: false, error: 'Batch deadline exceeded before send' }); continue; }
         try {
           const params = resolve$N(c.params || {});
           const perMs = Math.max(50, Math.min(CDP_EXEC_TIMEOUT_MS, deadline - Date.now()));
@@ -286,9 +311,12 @@ async function runBatch(msg, sender) {
           R.push({ ok: false, error: e.message });
         }
       } else if (c.cmd === 'semantic') {
-        R.push(await handleSemantic(c, sender));
+        if (attached === tabId && c.method === 'act') {
+          await safeDetach(attached);
+          attached = null;
+        }
+        R.push(await handleSemantic(c, sender, deadline));
       } else if (c.cmd === 'js' || c.cmd === 'execute_js') {
-        const tabId = resolveBatchTabId(c, msg, sender);
         if (!tabId) {
           R.push({ ok: false, error: 'no tabId for js command' });
           continue;
@@ -298,6 +326,8 @@ async function runBatch(msg, sender) {
             await safeDetach(attached);
             attached = null;
           }
+          if (pausedTabs.has(tabId)) { R.push(pausedErrorResponse(tabId)); continue; }
+          if (Date.now() >= deadline) { R.push({ ok: false, error: 'Batch deadline exceeded before JS' }); continue; }
           const perMs = Math.max(50, Math.min(CDP_EXEC_TIMEOUT_MS, deadline - Date.now()));
           const out = await withTimeout(executeJsInTab(tabId, c.code || c.script || '', true), perMs);
           if (out.timedOut === true) {
@@ -328,68 +358,11 @@ async function runBatch(msg, sender) {
   }
 }
 
-async function safeDetach(tabId) {
-  try { await chrome.debugger.detach({ tabId }); } catch (_) {}
-}
-
-function withTimeout(promise, ms) {
-  let timer;
-  const limit = new Promise(resolve => {
-    timer = setTimeout(() => resolve({ timedOut: true }), ms);
-  });
-  return Promise.race([
-    Promise.resolve(promise).then(value => ({ value }), error => ({ error })),
-    limit,
-  ]).finally(() => clearTimeout(timer));
-}
-
-async function attachFreshDebugger(tabId) {
-  try {
-    await chrome.debugger.attach({ tabId }, '1.3');
-  } catch (e) {
-    const message = e?.message || String(e);
-    if (!/already attached/i.test(message)) throw e;
-    await safeDetach(tabId);
-    await chrome.debugger.attach({ tabId }, '1.3');
-  }
-}
-
-// Called INSIDE withDebuggerLock: timeout detaches and returns inside the task, so the lock chain always settles.
-async function runLockedCdp(tabId, method, params, timeoutMs, enqueuedAt, queueBudgetMs) {
-  if (Date.now() - enqueuedAt > queueBudgetMs) {
-    return { ok: false, error: 'CDP command timed out in debugger queue before attach' };
-  }
-  // Attach is also bounded and awaited inside the lock so no late attach/detach races a later session.
-  const att = await withTimeout(attachFreshDebugger(tabId), 3000);
-  if (att.timedOut === true) {
-    await safeDetach(tabId);
-    return { ok: false, error: 'chrome.debugger.attach timed out' };
-  }
-  if ('error' in att) return { ok: false, error: att.error?.message || String(att.error) };
-  try {
-    const out = await withTimeout(chrome.debugger.sendCommand({ tabId }, method, params || {}), timeoutMs);
-    if (out.timedOut === true) {
-      await safeDetach(tabId);
-      return { ok: false, error: `CDP command timed out in extension after ${timeoutMs}ms` };
-    }
-    if ('error' in out) return { ok: false, error: out.error?.message || String(out.error) };
-    return { ok: true, data: out.value };
-  } finally {
-    await safeDetach(tabId);
-  }
-}
-async function handleCDP(msg, sender) {
-  const tabId = Number(msg.tabId === undefined ? sender?.tab?.id : msg.tabId);
-  if (!tabId) return { ok: false, error: 'no tabId' };
-  const n = Number(msg.timeoutMs);
-  const timeoutMs = Number.isFinite(n) && n > 0 ? Math.min(n, 30000) : CDP_EXEC_TIMEOUT_MS;
-  const enqueuedAt = Date.now();
-  return withDebuggerLock(tabId, () => runLockedCdp(tabId, msg.method, msg.params || {}, timeoutMs, enqueuedAt, timeoutMs + 5000));
-}
 // Filter out chrome:// and other internal tabs that can't be scripted
 const isScriptable = url => /^https?:/.test(url || '');
 const tabEffectiveUrl = tab => (tab && (tab.pendingUrl || tab.url)) || '';
 const isScriptableTab = tab => isScriptable(tabEffectiveUrl(tab)) || (extensionTabIds.has(tab.id) && tabEffectiveUrl(tab) === 'about:blank');
+const pageTitle = tab => tab.title?.replace(/^\[(?:(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] )?AI 操作中|AI 暂停)\](?: |$)/, '');
 
 // --- Shared page/CDP script builder core ---
 function smartProcessBridgeResult(result) {
@@ -457,24 +430,6 @@ function wsSend(sock, payload) {
   try { target.send(JSON.stringify(payload)); return true; } catch (_) { return false; }
 }
 
-// per-tab 串行化 attach/send/detach：超时的败者仍会跑完，但不会拆掉并发请求刚 attach 的会话
-const debuggerChains = new Map();
-function withDebuggerLock(tabId, task) {
-  const prev = debuggerChains.get(tabId) || Promise.resolve();
-  const next = prev.then(task, task);
-  const marker = next.then(() => {}, () => {});
-  debuggerChains.set(tabId, marker);
-  marker.then(() => {
-    if (debuggerChains.get(tabId) === marker) debuggerChains.delete(tabId);
-  });
-  return next;
-}
-async function withDebuggerLocks(tabIds, task) {
-  const ids = [...new Set(tabIds.filter(id => Number.isInteger(id) && id > 0))].sort((a, b) => a - b);
-  const step = async i => (i >= ids.length ? task() : withDebuggerLock(ids[i], () => step(i + 1)));
-  return step(0);
-}
-
 function scheduleProbe() {
   // Use chrome.alarms to survive MV3 service worker suspension
   chrome.alarms.create('tmwd-ws-probe', { delayInMinutes: 0.083 }); // ~5s
@@ -500,7 +455,7 @@ async function isServerAlive() {
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === 'tmwd-self-reload') {
-    chrome.runtime.reload();
+    reloadExtension();
     return;
   }
   if (alarm.name === 'tmwd-ws-keepalive') {
@@ -550,16 +505,19 @@ function cdpValueResult(res) {
 
 // Direct Runtime.evaluate (native completion values, no inner eval needed under strict CSP).
 async function runCdpFallback(tabId, code) {
+  if (pausedTabs.has(Number(tabId))) return pausedErrorResponse(tabId);
   let attached = false;
   try {
     await chrome.debugger.attach({ tabId }, '1.3');
     attached = true;
+    if (pausedTabs.has(Number(tabId))) return pausedErrorResponse(tabId);
     const first = await evalCdpOnce(tabId, code, CDP_EXEC_TIMEOUT_MS);
     if (first.timedOut) return { ok: false, error: { name: 'TimeoutError', message: 'CDP fallback timed out', stack: '' } };
     const r1 = cdpValueResult(first.res);
     if (!r1.error) return { ok: true, data: r1.value === undefined ? null : r1.value };
     // SyntaxError is thrown at parse time before any statement runs; safe to retry with an async wrapper for return/await.
     if (r1.syntax && /return|await/i.test(code)) {
+      if (pausedTabs.has(Number(tabId))) return pausedErrorResponse(tabId);
       const wrapped = '(async () => {\n' + autoReturnBody(code) + '\n})()';
       const second = await evalCdpOnce(tabId, wrapped, CDP_EXEC_TIMEOUT_MS);
       if (second.timedOut) return { ok: false, error: { name: 'TimeoutError', message: 'CDP fallback timed out', stack: '' } };
@@ -619,6 +577,12 @@ async function handleWsExec(data, sock) {
     wsSend(sock, { type: 'error', id: data.id, error: 'No tabId provided' });
     return;
   }
+  if (pausedTabs.has(Number(tabId))) {
+    notifyTabHud(tabId, { paused: true });
+    wsSend(sock, { type: 'error', id: data.id, error: 'Tab is paused by user (human takeover active)' });
+    return;
+  }
+  notifyTabHud(tabId, { phase: 'start', label: 'AI 正在执行脚本…' });
   // Use onCreated listener to reliably capture new tabs (avoids race condition with query-diff)
   const newTabIds = new Set();
   // 只认本标签页打开的新标签，避免并发请求互相截获对方的新标签
@@ -633,7 +597,7 @@ async function handleWsExec(data, sock) {
     // Get full info for captured new tabs
     const newTabs = [];
     for (const id of newTabIds) {
-      try { const t = await chrome.tabs.get(id); newTabs.push({id: t.id, url: t.url, title: t.title}); } catch (_) {}
+      try { const t = await chrome.tabs.get(id); newTabs.push({id: t.id, url: t.url, title: pageTitle(t)}); } catch (_) {}
     }
     if (res?.ok) {
       wsSend(sock, { type: 'result', id: data.id, result: res.data, newTabs });
@@ -645,6 +609,7 @@ async function handleWsExec(data, sock) {
     wsSend(sock, { type: 'error', id: data.id, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } });
   } finally {
     chrome.tabs.onCreated.removeListener(onCreated);
+    notifyTabHud(tabId, { phase: 'end' });
   }
 }
 
@@ -672,7 +637,7 @@ async function connectWS() {
     const tabs = (await chrome.tabs.query({})).filter(t => isScriptableTab(t));
     const msg = {
       type: 'ext_ready',
-      tabs: tabs.map(t => ({ id: t.id, url: t.pendingUrl || t.url, title: t.title }))
+      tabs: tabs.map(t => ({ id: t.id, url: t.pendingUrl || t.url, title: pageTitle(t) }))
     };
     if (bridgeConfig.bridgeToken) msg.token = bridgeConfig.bridgeToken;
     wsSend(socket, msg);
@@ -723,6 +688,7 @@ async function connectWS() {
 }
 
 // Initial connect + wake-up hooks
+updateActivityBadge(); // A restarted worker may inherit the previous badge, not its timers.
 connectWS();
 chrome.runtime.onStartup.addListener(() => connectWS());
 chrome.runtime.onInstalled.addListener(() => connectWS());
@@ -738,7 +704,7 @@ async function sendTabsUpdate() {
   if (seq !== tabsUpdateSeq) return;
   const msg = {
     type: 'tabs_update',
-    tabs: tabs.map(t => ({ id: t.id, url: t.pendingUrl || t.url, title: t.title }))
+    tabs: tabs.map(t => ({ id: t.id, url: t.pendingUrl || t.url, title: pageTitle(t) }))
   };
   if (bridgeConfig.bridgeToken) msg.token = bridgeConfig.bridgeToken;
   wsSend(socket, msg);
@@ -747,7 +713,11 @@ chrome.tabs.onUpdated.addListener((_, changeInfo) => {
   if (changeInfo.status === 'complete' || changeInfo.url) sendTabsUpdate();
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
-  extensionTabIds.delete(Number(tabId));
+  const numId = Number(tabId);
+  extensionTabIds.delete(numId);
+  pausedTabs.delete(numId);
+  activeTabOps.delete(numId);
+  removeBadgeTab(numId);
   sendTabsUpdate();
 });
 chrome.tabs.onCreated.addListener(() => sendTabsUpdate());

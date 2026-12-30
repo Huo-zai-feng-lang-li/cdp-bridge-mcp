@@ -1,5 +1,7 @@
 /dist/
 /.venv/
+/.venv*/
+
 /src/cdp_bridge.egg-info/
 /.idea/
 /build/

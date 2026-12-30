@@ -5,6 +5,7 @@ const DEFAULT_CONFIG = {
 };
 
 document.addEventListener('DOMContentLoaded', () => {
+  bindPauseControl();
   document.getElementById('saveBridge').addEventListener('click', saveBridgeConfig);
   document.getElementById('genToken').addEventListener('click', generateToken);
   document.getElementById('toggleBadge').addEventListener('click', toggleBadge);
@@ -14,6 +15,53 @@ document.addEventListener('DOMContentLoaded', () => {
   loadBridgeConfig();
   loadBadgeState();
 });
+
+async function requestPauseState(request) {
+  const response = await chrome.runtime.sendMessage(request);
+  const paused = response?.data?.paused;
+  if (!response?.ok || typeof paused !== 'boolean' || ('paused' in request && paused !== request.paused)) {
+    throw new Error('Unconfirmed pause state');
+  }
+  return paused;
+}
+
+function bindPauseControl() {
+  const button = document.getElementById('togglePause');
+  const state = document.getElementById('pauseState');
+  let current;
+
+  async function sync() {
+    button.disabled = true;
+    try {
+      // Revalidate the active tab on every click. Never toggle a different tab or guess its state.
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tabId = tab?.id;
+      if (!Number.isSafeInteger(tabId) || tabId <= 0) throw new Error('No active tab');
+      const writing = current?.tabId === tabId;
+      const request = writing
+        ? { cmd: 'hud_pause_set', tabId, paused: !current.paused }
+        : { cmd: 'hud_pause_get', tabId };
+      state.textContent = writing ? '正在更新…' : '正在查询…';
+      const paused = await requestPauseState(request);
+      current = { tabId, paused };
+      state.textContent = paused ? '已暂停 AI · 已阻止后续操作' : 'AI 操作未暂停';
+      button.textContent = paused ? '恢复 AI' : '暂停 AI';
+      button.classList.toggle('paused', paused);
+    } catch (_) {
+      current = undefined;
+      state.textContent = '接管状态未确认，请重试';
+      button.textContent = '重新查询';
+      button.classList.remove('paused');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  button.addEventListener('click', event => {
+    if (event.isTrusted && !button.disabled) sync();
+  });
+  sync();
+}
 
 async function loadBridgeConfig() {
   const resp = await chrome.runtime.sendMessage({ cmd: 'bridge_config_get' });
@@ -69,19 +117,19 @@ async function saveBridgeConfig() {
 
 function updateBadgeButton(visible) {
   const btn = document.getElementById('toggleBadge');
-  btn.textContent = visible ? '隐藏浮标' : '显示浮标';
+  btn.textContent = visible ? '关闭提醒' : '开启提醒';
 }
 
 async function loadBadgeState() {
-  const stored = await chrome.storage.local.get(['badgeHidden']);
-  updateBadgeButton(!stored.badgeHidden);
+  const stored = await chrome.storage.local.get(['hudDisabled']);
+  updateBadgeButton(!stored.hudDisabled);
 }
 
 async function toggleBadge() {
-  const stored = await chrome.storage.local.get(['badgeHidden']);
-  const newHidden = !stored.badgeHidden;
-  await chrome.storage.local.set({ badgeHidden: newHidden });
-  updateBadgeButton(!newHidden);
+  const stored = await chrome.storage.local.get(['hudDisabled']);
+  const newDisabled = !stored.hudDisabled;
+  await chrome.storage.local.set({ hudDisabled: newDisabled });
+  updateBadgeButton(!newDisabled);
 }
 
 function generateToken() {

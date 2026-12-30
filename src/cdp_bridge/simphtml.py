@@ -1,12 +1,17 @@
+import json
+import re
 import sys
+import uuid
+from threading import Event
+
 try: from bs4 import BeautifulSoup
 except ImportError: print("[Error] BeautifulSoup4 未安装，请叫Agent安装BeautifulSoup4，再使用web相关工具。", file=sys.stderr)
 
-js_optHTML = r'''function optHTML(text_only=false) {
+js_optHTML = r'''function optHTML(text_only=false, visit=null) {
 function createEnhancedDOMCopy() {  
   const nodeInfo = new WeakMap();  
   const ignoreTags = ['SCRIPT', 'STYLE', 'NOSCRIPT', 'META', 'LINK', 'COLGROUP', 'COL', 'TEMPLATE', 'PARAM', 'SOURCE'];  
-  const ignoreIds = ['ljq-ind'];  
+  const ignoreIds = ['ljq-ind', 'cdp-bridge-hud-root'];  
   function cloneNode(sourceNode, keep=false) {  
     if (sourceNode.nodeType === 8 ||   
         (sourceNode.nodeType === 1 && (  
@@ -15,12 +20,16 @@ function createEnhancedDOMCopy() {
         ))) {  
       return null;  
     }  
-    if (sourceNode.nodeType === 3) return sourceNode.cloneNode(false);  
+    visit?.(sourceNode);
+    if (sourceNode.nodeType === 3) return sourceNode.cloneNode(false);
     const clone = sourceNode.cloneNode(false);
     if (sourceNode.tagName === 'INPUT' && sourceNode.type === 'password') { clone.removeAttribute('value'); }
-    else if ((sourceNode.tagName === 'INPUT' || sourceNode.tagName === 'TEXTAREA') && sourceNode.value) clone.setAttribute('value', sourceNode.value);
-    if (sourceNode.tagName === 'INPUT' && (sourceNode.type === 'radio' || sourceNode.type === 'checkbox') && sourceNode.checked) clone.setAttribute('checked', '');
-    else if (sourceNode.tagName === 'SELECT' && sourceNode.value) clone.setAttribute('data-selected', sourceNode.value);  
+    else if ((sourceNode.tagName === 'INPUT' || sourceNode.tagName === 'TEXTAREA') && (sourceNode.value || sourceNode.defaultValue)) {
+      clone.setAttribute('value', sourceNode.value);
+    }
+    if (sourceNode.tagName === 'INPUT' && (sourceNode.type === 'radio' || sourceNode.type === 'checkbox')) {
+      clone.toggleAttribute('checked', sourceNode.checked);
+    } else if (sourceNode.tagName === 'SELECT' && sourceNode.value) clone.setAttribute('data-selected', sourceNode.value);
     try { if (sourceNode.matches && sourceNode.matches(':-webkit-autofill')) { clone.setAttribute('data-autofilled', 'true'); if (!sourceNode.value) clone.setAttribute('value', '⚠️受保护-读tmwebdriver_sop的autofill章节提取'); } } catch(e) {}
 
     const isDropdown = sourceNode.classList?.contains('dropdown-menu') ||   
@@ -129,6 +138,7 @@ function createEnhancedDOMCopy() {
   };  
 }  
 const { domCopy, getNodeInfo, isVisible } = createEnhancedDOMCopy();
+if (!domCopy) return '';
 if (text_only) {
   const blocks = new Set(['DIV','P','H1','H2','H3','H4','H5','H6','LI','TR','SECTION','ARTICLE','HEADER','FOOTER','NAV','BLOCKQUOTE','PRE','HR','BR','DT','DD','FIGCAPTION','DETAILS','SUMMARY']);
   domCopy.querySelectorAll('*').forEach(el => {
@@ -319,7 +329,7 @@ root.querySelectorAll('iframe').forEach(f => {
 });
 return root.outerHTML;
     }
-optHTML()'''
+'''
 
 js_findMainList = r'''function findMainList(startElement = null) {
         const root = startElement || document.body;
@@ -606,60 +616,108 @@ def optimize_html_for_tokens(html):
     return soup
 
 
-temp_monitor_js = """function startStrMonitor(interval, monitorKey) {
-        if (window[monitorKey] && window[monitorKey].id) clearInterval(window[monitorKey].id);
-        window[monitorKey] = {extract: () => {
-            const texts = new Set(), walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-            let node, t, s; while (node = walker.nextNode())
-                ((t = node.textContent.trim()) && t.length > 10 && !(s = t.substring(0, 20)).includes('_')) && texts.add(s);
-            return texts;
-        }};
-        window[monitorKey].init = window[monitorKey].extract();
-        window[monitorKey].all = new Set();
-        window[monitorKey].id = setInterval(() => window[monitorKey].extract().forEach(t => window[monitorKey].all.add(t)), interval);
-        window[monitorKey].ttl = setTimeout(() => {
-            if (window[monitorKey]) {
-                clearInterval(window[monitorKey].id);
-                delete window[monitorKey];
-            }
-        }, 60000);
-    }  
-    startStrMonitor(450, __MONITOR_KEY__);
-"""  
-def start_temp_monitor(driver):  
-    try: driver.execute_js(_monitor_script("_tm"))
-    except: pass
+temp_monitor_js = r'''function startStrMonitor(key) {
+  const initial = new Set(), seen = new Set(), controls = [];
+  const view = () => [window.scrollX, window.scrollY, window.innerWidth, window.innerHeight, location.hash].join();
+  const beforeView = view(), focus = document.activeElement;
+  const observer = new MutationObserver(consume);
+  const observe = root => observer.observe(root, {
+    subtree: true, childList: true, attributes: true, characterData: true, characterDataOldValue: true
+  });
+  let dirty = false;
 
-def _monitor_script(monitor_key):
-    return temp_monitor_js.replace("__MONITOR_KEY__", json.dumps(monitor_key))
+  function remember(texts, value) {
+    const text = value?.trim();
+    if (text?.length > 10 && !text.slice(0, 20).includes('_')) texts.add(text.slice(0, 20));
+  }
 
-def get_temp_texts(driver, session_id=None, token=None, monitor_key="_tm", **kwargs):
-    js = """function stopStrMonitor(monitorKey) {
-        const monitor = window[monitorKey];
-        if (!monitor) return [];
-        clearInterval(monitor.id);
-        const final = monitor.extract();
-        const newlySeen = [...monitor.all].filter(t => !monitor.init.has(t));
-        let result;
-        if (newlySeen.length < 8) {
-            result = newlySeen;
-        } else {
-            result = newlySeen.filter(t => !final.has(t));
+  // Property writes need not emit input events or attribute mutations.
+  function liveValue(el) {
+    if (el.tagName === 'IFRAME') return el.contentDocument;
+    if (el.type === 'password') return null;
+    return el.type === 'checkbox' || el.type === 'radio' ? el.checked : el.value;
+  }
+  function baseline(node) {
+    if (node.nodeType === 3) return remember(initial, node.data);
+    if (node.shadowRoot) observe(node.shadowRoot);
+    if (node.tagName === 'IFRAME' && node.contentDocument) observe(node.contentDocument);
+    if (['INPUT', 'TEXTAREA', 'SELECT', 'IFRAME'].includes(node.tagName)) {
+      controls.push([node, liveValue(node)]);
+    }
+  }
+
+  function closest(node, selector) {
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    return el?.closest(selector);
+  }
+  // HTML title is tab metadata, outside the serialized body. SVG title keeps its lowercase tagName.
+  const ignored = node => node.tagName === 'TITLE' || node.parentElement?.tagName === 'TITLE' ||
+    closest(node, '#ljq-ind, #cdp-bridge-hud-root');
+  const nonText = node => closest(node, 'script, style, noscript, template');
+  function added(node) {
+    if (node.nodeType === 3) return remember(seen, node.data);
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    let text;
+    while ((text = walker.nextNode())) if (!ignored(text) && !nonText(text)) remember(seen, text.data);
+  }
+  function consume(records) {
+    for (const record of records) {
+      if (ignored(record.target)) continue;
+      if (record.type === 'childList') {
+        for (const node of record.removedNodes) if (!ignored(node)) dirty = true;
+        for (const node of record.addedNodes) {
+          if (ignored(node)) continue;
+          dirty = true;
+          if (!nonText(record.target) && !nonText(node)) added(node);
         }
-        if (monitor.ttl) clearTimeout(monitor.ttl);
-        delete window[monitorKey];
-        return result;
+      } else {
+        dirty = true;
+        if (record.type === 'characterData' && !nonText(record.target)) {
+          // Several writes can arrive in one microtask, even after a node was removed.
+          remember(seen, record.oldValue);
+          remember(seen, record.target.data);
         }
-        stopStrMonitor(__MONITOR_KEY__);
-    """.replace("__MONITOR_KEY__", json.dumps(monitor_key))
-    try: return list(set(driver.execute_js(js, session_id=session_id, token=token).get('data', [])))
-    except Exception as e: 
-        print(f"[simphtml] transient monitor failed: {type(e).__name__}", file=sys.stderr)
-        return []
-    
-import time, re, os, json, uuid
-def get_main_block(driver, extra_js="", text_only=False, session_id=None, token=None, **kwargs): 
-    resp = driver.execute_js(f"{extra_js}\n{js_optHTML}\nreturn optHTML({str(text_only).lower()});", session_id=session_id, token=token)
+      }
+    }
+  }
+
+  function stop(mode) {
+    const pending = observer.takeRecords();
+    observer.disconnect();
+    clearTimeout(ttl);
+    delete window[key];
+    if (mode === 'discard') return null;
+    consume(pending);
+    let transients = [...seen].filter(t => !initial.has(t));
+    const changed = dirty || beforeView !== view() || focus !== document.activeElement ||
+      controls.some(([el, value]) => liveValue(el) !== value);
+    let after = null;
+    if (changed && (mode === 'diff' || transients.length)) {
+      const final = transients.length ? new Set() : null;
+      try {
+        const snapshot = optHTML(false, final && (node => {
+          if (node.nodeType === 3) remember(final, node.data);
+        }));
+        if (mode === 'diff') after = snapshot;
+        if (final) transients = transients.filter(t => !final.has(t));
+      } catch { /* Return transients even if the final snapshot failed. */ }
+    }
+    return {changed, after, transients};
+  }
+
+  observe(document);
+  const ttl = setTimeout(() => stop('discard'), 60000);
+  Object.defineProperty(window, key, {configurable: true, value: stop});
+  return optHTML(false, baseline);
+}
+return startStrMonitor(__MONITOR_KEY__);'''
+
+
+def _monitor_script(monitor_key: str) -> str:
+    return js_optHTML + temp_monitor_js.replace("__MONITOR_KEY__", json.dumps(monitor_key))
+
+
+def _page_data(resp):
     if not isinstance(resp, dict):
         raise RuntimeError('page serialization returned an invalid response')
     if resp.get('timed_out'):
@@ -670,7 +728,12 @@ def get_main_block(driver, extra_js="", text_only=False, session_id=None, token=
         raise RuntimeError('page serialization returned an error')
     if 'data' not in resp:
         raise RuntimeError('page serialization response missing data')
-    page = resp.get('data', '')
+    return resp['data']
+
+
+def get_main_block(driver, extra_js="", text_only=False, session_id=None, token=None, **kwargs):
+    resp = driver.execute_js(f"{extra_js}\n{js_optHTML}\nreturn optHTML({str(text_only).lower()});", session_id=session_id, token=token)
+    page = _page_data(resp)
     if page is None:
         page = ''
     elif not isinstance(page, str):
@@ -682,9 +745,16 @@ def get_main_block(driver, extra_js="", text_only=False, session_id=None, token=
         return page.strip()
     return page
 
+def _clean_page(page):
+    soup = optimize_html_for_tokens(page)
+    for div in soup.select('div[data-tag="iframe"]'):
+        div.name = 'iframe'; del div['data-tag']
+    return soup
+
+
 def find_changed_elements(before_html, after_html):
-    before_soup = BeautifulSoup(before_html, 'html.parser')
-    after_soup = BeautifulSoup(after_html, 'html.parser')
+    before_soup = _clean_page(before_html)
+    after_soup = _clean_page(after_html)
     def direct_text(el):
         return ''.join(t.strip() for t in el.find_all(string=True, recursive=False)).strip()
     def get_sig(el):
@@ -721,7 +791,7 @@ def find_changed_elements(before_html, after_html):
     return result
 
 def get_html(driver, cutlist=False, maxchars=35000, instruction="", extra_js="", text_only=False, session_id=None, token=None, **kwargs):
-    if cutlist:
+    if cutlist and not text_only:
         list_resp = driver.execute_js(js_findMainList + "return findMainList(document.body);", session_id=session_id, token=token)
         if not isinstance(list_resp, dict):
             raise RuntimeError('list detection returned an invalid response')
@@ -741,9 +811,7 @@ def get_html(driver, cutlist=False, maxchars=35000, instruction="", extra_js="",
         if len(page) <= maxchars: return page
         marker = f" [TRUNCATED {len(page) - maxchars} chars]"
         return page[:max(0, maxchars - len(marker))] + marker[:maxchars]
-    soup = optimize_html_for_tokens(page)
-    for div in soup.select('div[data-tag="iframe"]'):
-        div.name = 'iframe'; del div['data-tag']
+    soup = _clean_page(page)
     html = str(soup)
     if not cutlist: return html
     lists = rr if isinstance(rr, list) else ([rr] if isinstance(rr, dict) and rr.get('selector') else [])
@@ -864,27 +932,13 @@ def smart_truncate(soup, budget, _depth=0):
         else: cut(c, new_keep)
     return soup
 
-def execute_js_rich(script, driver, no_monitor=False, session_id=None, token=None, **kwargs):
-    last_html = None
-    monitor_key = None if no_monitor else f"_tm_{uuid.uuid4().hex}"
-    cancel_event = kwargs.get('cancel_event')
-    target_tab_id = session_id if session_id is not None else getattr(driver, 'default_session_id', '')
-    def is_cancelled():
-        try: return cancel_event is not None and cancel_event.is_set()
-        except Exception: return False
-    if not no_monitor:
-        try: last_html = get_html(driver, cutlist=False, extra_js=_monitor_script(monitor_key), maxchars=9999999, session_id=session_id, token=token)
-        except: pass
-    if is_cancelled():
-        if monitor_key:
-            try: get_temp_texts(driver, session_id=session_id, token=token, monitor_key=monitor_key)
-            except: pass
-        return {"status": "error", "code": "cancelled", "js_return": None, "tab_id": target_tab_id, "error": "execution cancelled"}
-    result = None;  error_msg = None;  reloaded = False; newTabs = [];  is_timeout = False
+def _execute_once(script, driver, target_tab_id, route):
+    result = error_msg = None
+    reloaded = is_timeout = False
     response = {}
     try:
         print(f"Executing JavaScript ({len(script)} chars)", file=sys.stderr)
-        response = driver.execute_js(script, session_id=session_id, token=token)
+        response = driver.execute_js(script, **route)
         if not isinstance(response, dict):
             raise RuntimeError('JavaScript execution returned an invalid response')
         if response.get('timed_out'):
@@ -897,8 +951,7 @@ def execute_js_rich(script, driver, no_monitor=False, session_id=None, token=Non
             raise RuntimeError('JavaScript execution returned an error')
         if 'data' not in response:
             raise RuntimeError('JavaScript execution response missing data')
-        result = response['data'] if 'data' in response else response.get('result')
-        if not no_monitor: time.sleep(1)
+        result = response['data']
     except Exception as e:
         is_timeout = isinstance(e, TimeoutError)
         error = e.args[0] if e.args else str(e)
@@ -911,31 +964,74 @@ def execute_js_rich(script, driver, no_monitor=False, session_id=None, token=Non
         **({"code": "timeout" if is_timeout else ("reloaded" if reloaded else "js_error")} if error_msg else {}),
         "js_return": result,
         "tab_id": target_tab_id
-    }  
+    }
     if reloaded: rr['reloaded'] = reloaded
-    if isinstance(response.get('newTabs'), list):
-        newTabs = response['newTabs']
-        if newTabs:
-            rr['newTabs'] = newTabs
+    if isinstance(response.get('newTabs'), list) and response['newTabs']:
+        rr['newTabs'] = response['newTabs']
     if error_msg: rr['error'] = error_msg
-    if no_monitor: return rr
-    if not reloaded:
-        try: rr['transients'] = get_temp_texts(driver, session_id=session_id, token=token, monitor_key=monitor_key)
-        except: rr['transients'] = []
-    if not reloaded and len(newTabs) == 0:
-        try:
-            current_html = get_html(driver, cutlist=False, maxchars=9999999, session_id=session_id, token=token)
-            if last_html is None: raise Exception("no baseline")
-            diff_data = find_changed_elements(last_html, current_html)
-            change_count = diff_data.get('changed', 0)
-            top_change = diff_data.get('top_change', '')
-            diff_summary = f"DOM变化量: {change_count}"
-            if top_change: diff_summary += f"\n最显著变化:\n{top_change}"
-            transients = rr.get('transients', [])
-            if change_count == 0 and not transients and len(newTabs) == 0:
-                diff_summary += " (页面无变化)"
-                rr['suggestion'] = "页面无明显变化"
-        except:
-            diff_summary = "页面变化监控不可用"
-        rr['diff'] = diff_summary
     return rr
+
+
+def _monitor_data(driver, script, route):
+    try:
+        return _page_data(driver.execute_js(script, **route))
+    except Exception as exc:
+        print(f"[simphtml] DOM monitor failed: {type(exc).__name__}", file=sys.stderr)
+        return None
+
+
+def _add_changes(result, before, report):
+    texts = report.get("transients") if isinstance(report, dict) else None
+    valid = isinstance(texts, list) and all(isinstance(t, str) for t in texts)
+    result["transients"] = texts if valid else []
+    if result.get("newTabs"):
+        return
+    result["diff"] = "页面变化监控不可用"
+    if not valid or not isinstance(before, str) or not isinstance(report.get("changed"), bool):
+        return
+    changed = report["changed"]
+    after = report.get("after") if changed else before
+    if not isinstance(after, str):
+        return
+    try:
+        diff = find_changed_elements(before, after) if before != after else {"changed": 0}
+    except Exception as exc:
+        print(f"[simphtml] DOM diff failed: {type(exc).__name__}", file=sys.stderr)
+        return
+    result["diff"] = f"DOM变化量: {diff['changed']}"
+    if diff.get("top_change"):
+        result["diff"] += f"\n最显著变化:\n{diff['top_change']}"
+    elif not diff["changed"] and not texts:
+        result["diff"] += " (简化快照无明显变化)" if changed else " (监控窗口内未检测到变化)"
+        result["suggestion"] = "页面无明显变化"
+
+
+def execute_js_rich(script, driver, no_monitor=False, session_id=None, token=None, *, cancel_event: Event | None = None):
+    route = {"session_id": session_id, "token": token}
+    target_tab_id = session_id if session_id is not None else getattr(driver, 'default_session_id', '')
+    cancel = cancel_event if cancel_event is not None else Event()
+    cancelled = {"status": "error", "code": "cancelled", "js_return": None,
+                 "tab_id": target_tab_id, "error": "execution cancelled"}
+    if cancel.is_set():
+        return cancelled
+    if no_monitor:
+        return _execute_once(script, driver, target_tab_id, route)
+
+    key = f"_tm_{uuid.uuid4().hex}"
+    mode = "discard"
+    try:
+        before = _monitor_data(driver, _monitor_script(key), route)
+        if cancel.is_set():
+            return cancelled
+        result = _execute_once(script, driver, target_tab_id, route)
+        if result.get("reloaded"):
+            return result
+        # A short host-side grace period also works on background tabs with throttled JS timers.
+        if cancel.is_set() or (result["status"] == "success" and cancel.wait(0.08)):
+            return cancelled
+        mode = "texts" if result.get("newTabs") else "diff"
+    finally:
+        stop = f'return window[{json.dumps(key)}]?.({json.dumps(mode)}) ?? null;'
+        report = _monitor_data(driver, stop, route)
+    _add_changes(result, before, report)
+    return result

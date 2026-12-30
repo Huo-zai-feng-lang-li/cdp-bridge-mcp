@@ -1,0 +1,226 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CDP Bridge E2E</title>
+<style>
+  #bridge-e2e { margin: 90px 20px 20px; font: 16px system-ui; }
+  #bridge-e2e :is(section, form) { margin: 12px 0; }
+  #bridge-e2e :is(button, input, select) { min-height: 30px; }
+  #bridge-e2e input:not([type=checkbox]) { width: 124px; }
+  #zone, #menu { position: relative; display: inline-block; }
+  #mask { position: absolute; inset: 0; background: #dce7ff; }
+  #panel { display: none; position: absolute; background: white; }
+  #menu:hover #panel { display: block; }
+  #box { overflow-y: auto; width: 240px; height: 62px; }
+  #tail { position: fixed; bottom: 20px; right: 20px; }
+</style>
+<main id="bridge-e2e">
+  <p id="notice">CDP Bridge E2E · local test only</p>
+  <form id="order" autocomplete="off">
+    <input id="text" aria-label="Text">
+    <label>Choice<select id="choice">
+      <option value="a">Alpha</option><option value="b">乙选项</option>
+      <option disabled value="c">Disabled</option>
+    </select></label>
+    <button type="submit">Submit</button>
+  </form>
+  <section>
+    <button id="counter"><span>Count</span></button>
+    <label><input type="checkbox" id="tick">Tick</label>
+    <span id="host"></span>
+    <span id="menu"><button id="hover">Menu</button><span id="panel">Visible</span></span>
+    <span id="zone"><button id="under">Covered</button><span id="mask" hidden>Loading</span></span>
+    <button id="key">Activate</button>
+    <button id="once">Once</button>
+    <button id="drop">Remove</button>
+  </section>
+  <section>
+    <button disabled id="deny">Deny</button>
+    <input readonly aria-label="Locked" id="locked" value="locked">
+    <input type="number" aria-label="Number" id="number" value="7">
+    <input maxlength="3" aria-label="Short" id="short" value="abc">
+    <input aria-label="Controlled" id="controlled" value="before">
+    <input aria-label="Swapped" id="swapped" value="old">
+  </section>
+  <section>
+    <button id="delay">Delay</button><output id="ready">Waiting</output>
+    <button id="stale">Replace</button><button id="jump">Jump</button>
+    <a id="fresh">New document</a>
+    <input aria-label="Edit" id="edit" value="original">
+    <input aria-label="Takeover" id="takeover" readonly value="idle">
+  </section>
+  <div id="box" tabindex="0" aria-label="Scroll"><div style="height:600px">Local scroll</div></div>
+  <article id="list"></article>
+</main>
+<script>
+(() => {
+  const fixture = document.getElementById("bridge-e2e");
+  const $ = id => fixture.querySelector("#" + id);
+  const s = window.e2e = {
+    $, count: 0, trusted: 0, submitted: 0, shadow: 0, key: 0, mask: 0, under: 0,
+    zoneDown: 0, once: 0, drop: 0, pointerEvents: 0,
+    stale: 0, delay: 0, jump: 0, changes: 0, rollback: 0, blockedWrites: 0,
+    keys: [], choiceEvents: [], outcomes: {}, longTasks: [], manual: false,
+  };
+  document.addEventListener("visibilitychange", () => s.changes++);
+  for (const type of ["pointerover", "pointermove", "pointerdown", "pointerup",
+                      "mouseover", "mousemove", "mousedown", "mouseup", "click"]) {
+    document.addEventListener(type, () => s.pointerEvents++, true);
+  }
+  new PerformanceObserver(entries => {
+    for (const entry of entries.getEntries()) s.longTasks.push(Math.round(entry.duration));
+  }).observe({type: "longtask"});
+  $("order").onsubmit = event => { event.preventDefault(); s.submitted++; };
+  $("text").onkeydown = event => s.keys.push([event.key, event.isTrusted]);
+  $("counter").onclick = event => {
+    s.count++;
+    if (event.isTrusted) s.trusted++;
+    if (s.count === 1) s.idleStart = performance.now();
+  };
+  $("key").onclick = event => { s.key++; s.keyTrusted = event.isTrusted; };
+  $("once").onclick = () => {
+    s.once++;
+    $("once").disabled = true;
+    $("text").focus();
+  };
+  $("drop").onclick = () => { s.drop++; $("drop").remove(); };
+  $("zone").onpointerdown = () => s.zoneDown++;
+  $("under").onclick = () => s.under++;
+  $("mask").onclick = () => s.mask++;
+  for (const name of ["input", "change"]) {
+    $("choice").addEventListener(name, () => s.choiceEvents.push(name));
+    for (const id of ["locked", "number", "short"]) {
+      $(id).addEventListener(name, () => s.blockedWrites++);
+    }
+  }
+  $("deny").onclick = () => s.blockedWrites++;
+  const root = $("host").attachShadow({ mode: "open" });
+  root.innerHTML = "<button>Shadow</button>";
+  root.querySelector("button").onclick = event => { s.shadow++; s.shadowTrusted = event.isTrusted; };
+  $("controlled").oninput = () => {
+    setTimeout(() => { $("controlled").value = "before"; s.rollback++; }, 25);
+  };
+  $("swapped").oninput = () => setTimeout(() => {
+    const next = $("swapped").cloneNode();
+    next.value = "replacement";
+    $("swapped").replaceWith(next);
+  }, 25);
+  document.addEventListener("click", event => { if (event.target.id === "stale") s.stale++; });
+  $("jump").onclick = () => {
+    s.jump++;
+    setTimeout(() => { location.hash = "next"; $("jump").replaceWith("Arrived"); }, 40);
+  };
+  $("delay").onclick = () => {
+    s.delay++;
+    setTimeout(() => { $("ready").value = "Ready"; }, 650);
+  };
+  s.large = () => {
+    $("list").innerHTML = "<div><span>Row</span><span> data</span></div>".repeat(3000)
+      + Array.from({length:350}, (_, i) => `<button>Extra ${i}</button>`).join("")
+      + '<button id="tail">Pinned</button>';
+    return document.querySelectorAll("*").length;
+  };
+  s.hit = id => {
+    const rect = $(id).getBoundingClientRect();
+    const x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2);
+    return [document.elementFromPoint(x, y)?.id, x, y];
+  };
+  s.menuOpen = () => $("hover").matches(":hover") && !!$("panel").offsetWidth;
+  s.edit = () => {
+    const input = $("edit");
+    input.focus();
+    input.value = "人工修改";
+    input.dispatchEvent(new Event("input", {bubbles:true}));
+    input.setSelectionRange(0, 2);
+    return input === document.activeElement;
+  };
+  s.monitor = () => {
+    const tmp = document.createElement("div");
+    tmp.textContent = "Transient sample";
+    document.body.append(tmp);
+    tmp.remove();
+    $("notice").textContent = "Persistent sample";
+    return true;
+  };
+
+  // Record outcomes before another JS probe can replace the HUD label.
+  const hud = document.getElementById("cdp-bridge-hud-root");
+  if (!hud?.shadowRoot) return;
+  const find = selector => hud.shadowRoot.querySelector(selector);
+  const pill = find(".hud-pill"), label = find(".hud-label"), button = find(".hud-btn");
+  const widths = new Set();
+  const activeMarker = /^\[(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] )?AI 操作中\](?: |$)/;
+  let previousLabel, previousOutcome;
+  const sampleBurst = () => {
+    const b = s.burst;
+    if (!b || b.hidden) return;
+    if (!pill.classList.contains("is-visible")) { b.hidden = true; return; }
+    const text = label.textContent, state = pill.dataset.outcome;
+    if (previousLabel !== undefined && previousLabel !== text) b.textChanges++;
+    if (previousOutcome !== undefined && previousOutcome !== state) b.stateChanges++;
+    previousLabel = text;
+    previousOutcome = state;
+    b.continuous ||= text.includes("连续操作");
+    b.sent = state === "success" && text.includes("点击");
+    b.min = Math.min(b.min, pill.offsetWidth);
+    b.max = Math.max(b.max, pill.offsetWidth);
+    b.markerHeld &&= activeMarker.test(document.title);
+  };
+  const watchTitle = () => {
+    const active = activeMarker.test(document.title);
+    if (s.burst && !active) s.burst.restores++;
+    if (active) {
+      s.activeTitle = true;
+      if (document.hidden) s.backgroundTitle = true;
+    } else if (document.title.startsWith("[AI 暂停] ")) {
+      s.pausedTitle = true;
+    } else if (s.idleStart && !s.restoredAfter) {
+      s.restoredAfter = performance.now() - s.idleStart;
+    }
+  };
+  // Sampling via a second JS call would itself trigger a new activity marker.
+  new MutationObserver(watchTitle).observe(document.head, {childList:true, characterData:true, subtree:true});
+  document.addEventListener("visibilitychange", watchTitle);
+  watchTitle();
+  s.stableWidth = () => widths.size === 1 && widths.has(Math.min(420, innerWidth - 16));
+  s.hudReady = () => {
+    const rect = button.getBoundingClientRect();
+    return hud.getAttribute("aria-hidden") !== "true" && label.getAttribute("role") === "status"
+      && pill.classList.contains("is-visible") && getComputedStyle(button).visibility === "visible"
+      && button.tabIndex >= 0 && !button.disabled && rect.height >= 43.5 && rect.width >= 71.5;
+  };
+  $("counter").onpointerdown = () => {
+    if (s.armBurst && !s.burst) {
+      s.burst = {textChanges:0, stateChanges:0, min:Infinity, max:0, markerHeld:true, restores:0};
+    }
+    sampleBurst();
+    const spot = find(".hud-spotlight"), bounds = spot.getBoundingClientRect();
+    const target = $("counter").getBoundingClientRect();
+    s.preview = spot.classList.contains("is-visible") && bounds.left <= target.left
+      && bounds.right >= target.right && bounds.top <= target.top && bounds.bottom >= target.bottom;
+  };
+  const track = () => {
+    sampleBurst();
+    // offsetWidth measures layout, unaffected by the entrance transform.
+    if (!s.widthsChecked && pill.classList.contains("is-visible")) widths.add(pill.offsetWidth);
+    if (pill.dataset.outcome && label.textContent.trim()) s.outcomes[pill.dataset.outcome] = true;
+    if (s.idleStart && s.successAfter === undefined && pill.dataset.outcome === "success") {
+      s.successAfter = performance.now() - s.idleStart;
+    }
+    if (!s.manual) return;
+    const status = $("takeover"), notice = $("notice");
+    if (pill.classList.contains("is-paused")) {
+      if (status.value !== "idle" || !/已阻止后续操作/.test(label.textContent)
+          || !/恢复/.test(button.textContent)) return;
+      status.value = "held";
+      notice.textContent = "已暂停。请保持暂停，等此处提示恢复。";
+      setTimeout(() => {
+        if (status.value === "held") notice.textContent = "请现在手动点击浮标的恢复按钮。";
+      }, 5000);
+    } else if (status.value === "held") {
+      status.value = "resumed";
+    }
+  };
+  new MutationObserver(track).observe(pill, {attributes:true, childList:true, subtree:true});
+  track();
+})();
+</script>

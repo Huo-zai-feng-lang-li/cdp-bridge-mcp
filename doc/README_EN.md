@@ -69,7 +69,15 @@ For other clients, use `uvx cdp-bridge@latest` as the local MCP command.
 | Screenshots and diagnostics | `browser_screenshot`, `browser_save_image`, `browser_network_requests`, `browser_console_messages` |
 | Extension | `browser_reload_extension` |
 
-`browser_act` uses references returned by `browser_observe` and supports click, fill, hover, key press and scroll. Pass `tab_id` / `switch_tab_id` to scope a call to a specific tab.
+Use `browser_observe` refs with `browser_act`. Pass `tab_id` / `switch_tab_id` explicitly, especially when sharing a browser across people, tabs or clients. `browser_switch_tab` changes the MCP default only; `browser_focus_tab` actually activates the tab and focuses its window.
+
+### Acting and handing control back
+
+- Observe first, then act with the same `page_revision` and `ref`. Controls in the viewport come first. The extension’s own pause button is excluded. If `truncated` is true, scroll and observe again.
+- `click`, `hover` and `press` use native CDP input and need debugger access. `click` / `hover` require a visible target tab; a hidden tab returns `requires_focus` without sending mouse input. Decide whether to call `browser_focus_tab` to bring that tab into view (it changes the active tab and window focus), then observe again. `press`, `fill` and `scroll` still work in background tabs. Hover before using hover menus and verify the menu appeared. Resolve obstructions rather than clicking through them with scripts. Use `fill` for text.
+- Pause the current tab from the in-page indicator or extension popup before taking over. Pause blocks subsequent writes, closing, navigation and forced focus for that tab; it cannot undo input already dispatched. Read-only `browser_observe` remains available. Resume manually and observe again.
+- Action completion is not business confirmation. Use `browser_wait` for an explicit outcome after saving or submitting. On `requires_observe: true` or an unknown outcome, recheck the page rather than replaying a submission.
+- While reminders are enabled, an operated tab title gains `[AI 操作中]`, and a manually paused tab gains `[AI 暂停]`. The original title is restored after the reminder fades; newer titles written by the page are preserved. Tool results strip this internal prefix. The extension icon shows recently active tabs and keeps that number for about 1.5 seconds after an action ends. Rapid operations are coalesced into stable HUD text (at most one text change about every 0.7 seconds; a final result about 0.55 seconds after the last action). Real actions are not delayed; errors, unverified results and manual pauses are shown immediately. Turning reminders off removes title prefixes but keeps the recovery control on paused pages.
 
 ## Notes
 
@@ -77,14 +85,14 @@ For other clients, use `uvx cdp-bridge@latest` as the local MCP command.
 - Browser dialogs are non-blocking: `alert` shows a short toast, `confirm` is cancelled and returns `false`, and `prompt` is cancelled and returns `null`.
 - `browser_batch` may return `partial` and `failures`; inspect each result. A timeout means no reply arrived before the deadline; commands may already have been delivered, so do not blindly replay clicks, fills or navigation.
 - `browser_console_messages` returns a bounded cache of recent `error` / `unhandledrejection` entries (up to 50), not the complete DevTools Console history.
-- Multiple MCP clients can share the master bridge (`18765` / `18766`); later instances may proxy it in remote mode. **Under concurrent multi-client work always pass an explicit `tab_id` / `switch_tab_id` on every call** (the implicit default tab is shared across sessions and races); commands with lost replies are never replayed automatically.
+- Multiple clients can share the master bridge (`18765` / `18766`); later instances can proxy in remote mode. MCP sessions can have separate default tabs, but the page itself is shared when targeting the same tab.
 - Only connect trusted MCP clients. `browser_reload_extension` reloads the browser extension but does not update the Python MCP process; restart the Python MCP/master bridge process after changing `server.py`, `simphtml.py` or `TMWebDriver.py`. `uvx cdp-bridge@latest` does not read the current workspace.
 - When `url` is omitted, `browser_new_tab` opens the master local HTTP server's `/blank` page (immediately scriptable). Both `browser_new_tab` and `browser_navigate` accept only `http(s)` URLs; other schemes return `error` without creating or navigating a tab.
 - `browser_navigate` returns `success` only after the target URL commits and `document.readyState` reaches at least `interactive` (up to ~10s); unreachable/error pages or timeouts return a non-`success` status without re-sending navigation. Hash navigation uses native browser behavior without duplicate synthetic events.
-- `browser_execute_js` defaults to `no_monitor=false` (DOM change monitoring, typically >1s overhead per call); pass `no_monitor: true` for fast loops. Pure JSON array/object strings are evaluated as JS literals; JSON objects with `cmd` are routed as extension/CDP commands.
-- `browser_act` `fill` reads back and validates the written value; browser-wiped/clamped values or native constraint failures roll back to the prior value, emit no `input`/`change` events and return `error`. Single-select `fill` accepts option value or label. `scroll` scrolls the target element, its nearest scrollable ancestor, or the window. `click`/`hover`/`press` dispatch untrusted synthetic events (no CSS `:hover`; `press` does not insert text characters—use `fill` for text).
+- `browser_execute_js` monitors DOM changes for a short interval by default, not arbitrary later updates. Pass `no_monitor: true` for read-only checks or fast loops. Pure JSON arrays/objects are evaluated as JS literals; JSON objects with `cmd` are routed as extension/CDP commands.
+- `browser_act` defaults to `wait_ms=80`. An explicit `0` skips the normal delay, but `fill` still allows a short interval for readback. Invalid native values roll back without `input`/`change`; a framework reverting the write is reported as unverified. Single-select `fill` accepts an option value or label. `scroll` prefers the nearest scrollable container.
 - `browser_wait` returns `status: "error"` immediately on JavaScript `SyntaxError`, and `status: "timeout"` when the condition stays falsy. Once a tab is pinned it always probes at least once (`timeout=0` still means one probe).
-- JSON `status` values remain tool-specific: `success` / `error`, plus `failed` (`execute_js`), `partial` (`batch`), `stale` (`act`), and `timeout` (`wait`/`navigate`/`batch`). MCP `isError` is generally `false` for handled tool failures (it is `true` for schema validation errors or unknown tools), so inspect the JSON `status` in the text payload.
+- Check JSON `status` (`success` / `error` / `timeout` / `partial`); non-success results set MCP `isError: true`. For `browser_act`, `code` can explain the next step: `stale` — observe again; `blocked` — check the obstruction or focus; `conflict` — let manual edits finish; `unverified` — check the actual outcome; `requires_focus` — bring the tab to the foreground, then observe again.
 - Privacy: neither `browser_scan` (HTML or plain text) nor `browser_observe` exposes `password` input values. On strict CSP pages where `unsafe-eval` is blocked, script tools automatically fall back to CDP `Runtime.evaluate`.
 
 ## Run locally and test
@@ -95,6 +103,14 @@ Offline regression (does not start a browser or bridge service):
 ./.venv/Scripts/python.exe -B -c "import sys,unittest; sys.path.insert(0,'src'); suite=unittest.defaultTestLoader.discover('tests', pattern='test*.py'); result=unittest.TextTestRunner(verbosity=2).run(suite); raise SystemExit(not result.wasSuccessful())"
 node --test --test-isolation=none tests/*.test.js
 ```
+
+Optional real-browser E2E (start the local service from current `src` and load the latest extension first). It connects to the existing bridge, uses only its own synthetic tabs, and closes them:
+
+```bash
+./.venv/Scripts/python.exe -B tests/e2e_browser.py --run
+```
+
+For supervised takeover, `--pause-only` waits for a human to click Pause on the synthetic page and later Resume; the script never substitutes that click.
 
 Start the local MCP service from the current `src`:
 

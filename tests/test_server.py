@@ -103,6 +103,15 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.driver.get_all_sessions.call_count, 1)
                 self.assertEqual(self.ctx.default_session_id, "22")
 
+    async def test_act_default_and_explicit_wait_are_sent_unchanged(self):
+        self.driver.execute_js.return_value = {"data": {"status": "success"}}
+        for wait in (None, 0, 45, 300, 5000):
+            with self.subTest(wait=wait):
+                kwargs = {} if wait is None else {"wait_ms": wait}
+                await self.call_tool(server.browser_act, "v", "r", "fill", **kwargs)
+                sent = json.loads(self.driver.execute_js.call_args.args[0])
+                self.assertEqual(sent["wait_ms"], 80 if wait is None else wait)
+
     async def test_scan_and_execute_use_pinned_target_even_with_stale_default(self):
         self.ctx.default_session_id = "99"
         with patch.object(server.simphtml, "get_html", return_value="page") as scan:
@@ -345,19 +354,22 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         def baseline(*args, **kwargs):
             loop.call_soon_threadsafe(started.set)
             release.wait(2)
-            return "<body>baseline</body>"
+            return {"data": "<body>baseline</body>"}
 
-        with patch.object(server.simphtml, "get_html", side_effect=baseline):
-            task = asyncio.create_task(server.browser_execute_js("userAction()"))
-            await asyncio.wait_for(started.wait(), timeout=2)
-            task.cancel()
-            try:
-                with self.assertRaises(asyncio.CancelledError):
-                    await task
-            finally:
-                release.set()
-            await loop.shutdown_default_executor()
-        self.assertNotIn("userAction()", [c.args[0] for c in self.driver.execute_js.call_args_list])
+        self.driver.execute_js.side_effect = baseline
+        task = asyncio.create_task(server.browser_execute_js("userAction()"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+        await loop.shutdown_default_executor()
+        calls = [c.args[0] for c in self.driver.execute_js.call_args_list]
+        self.assertEqual(2, len(calls))
+        self.assertNotIn("userAction()", calls)
+        self.assertIn("discard", calls[-1])
 
     async def test_wait_single_probe_budget_and_js_literals_match_driver_protocol(self):
         def probe(script, **kwargs):
@@ -569,6 +581,30 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(got, expected)
             # Shared legacy ctx default_session_id was not clobbered by real per-session switch_tab writes
             self.assertEqual(self.ctx.default_session_id, "22")
+
+    async def test_console_title_removes_only_one_exact_hud_marker(self):
+        cases = [
+            *((f"[{f} AI 操作中] 文档", "文档") for f in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"),
+            ("[⠋ AI 操作中]", ""),
+            ("[⠋ AI 操作中] [AI 暂停] 文档", "[AI 暂停] 文档"),
+            ("[⠋ AI 操作中]文档", "[⠋ AI 操作中]文档"),
+            ("[⠋ AI 暂停] 文档", "[⠋ AI 暂停] 文档"),
+            ("[⠿ AI 操作中] 文档", "[⠿ AI 操作中] 文档"),
+            ("[AI 操作中] 文档", "文档"),
+            ("[AI 暂停]  文档  ", " 文档  "),
+            ("[AI 操作中]", ""),
+            ("[AI 暂停]", ""),
+            ("[AI 操作中] [AI 暂停] 文档", "[AI 暂停] 文档"),
+            ("[AI 暂停]文档", "[AI 暂停]文档"),
+            (" [AI 操作中] 文档", " [AI 操作中] 文档"),
+            (None, None),
+        ]
+        for title, expected in cases:
+            with self.subTest(title=title):
+                data = {"title": title, "cached_errors": ["[AI 暂停] 原文"], "total_errors": 1}
+                self.driver.execute_js.return_value = {"data": data}
+                result = await self.call_tool(server.browser_console_messages, tab_id="22")
+                self.assertEqual({"status": "success", "data": {**data, "title": expected}}, result)
 
     async def test_console_and_network_tools_use_new_fields(self):
         self.driver.execute_js.return_value = {"data": {"cached_errors": [], "total_errors": 73}}
