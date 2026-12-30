@@ -1,4 +1,13 @@
-# 最新接续状态 (2026-12-30 20:32)
+# 最新接续状态 (2026-12-30 21:05)
+
+## 核心进展：0.1.33 推送与后台点击复测
+- 0.1.32 提交漏更 `pyproject.toml`（停在 0.1.31），本次 0.1.33 将 manifest 与 pyproject 一并升至 0.1.33；提交 `92ebd42` 已推送 origin/main，15 个文件（后台输入 + HUD 淡蓝动画 + 测试与文档）。
+- 复测取证（DSH 会话）：Node `native-input`/`semantic-receipt` 24/24；Python `test_server` 45/46，截图落盘用例在 DSH 沙箱内报 WinError 5（`open('xb')` 排他创建被拒），与 20:21 记录一致，沙箱外通过；扩展重载后未调 focus 的隐藏页点击 5.4s、悬停 5.8s 均成功且热搜榜实际切换，后台指针路径符合预期。
+- 遗留：经 DSH MCP 客户端并发两个后台 act 总耗时 ≈ 单发之和（10.6–12.3s），而 20:21 专项脚本并发为 5.05s。差异疑似出在 MCP 客户端连接或 `TMWebDriver` 单连接收发节奏（`TMWebDriver.py` `http_queue`/`receive` 路径未读完），尚未定位；不影响正确性，仅影响并发吞吐。
+
+---
+
+# 此前接续状态 (2026-12-30 20:32)
 
 ## 核心进展：淡蓝色操作动画与清理
 - `src/cdp_bridge/tmwd_cdp_bridge/content.js` 仅调整工作态：四边光浪和定位框淡蓝色 (#7DBEFF)，脉冲及胶囊浅蓝色 (#A5D6FF)。保留成功绿、暂停/未确认黄、错误红、原动效和减少动态行为。同步 `tests/content.test.js`，Node 175/175 通过。
