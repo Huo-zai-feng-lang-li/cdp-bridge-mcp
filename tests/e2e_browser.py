@@ -48,7 +48,7 @@ def check(ok, label):
 async def call(client, tool, status="success", **kwargs):
     data, is_error = unwrap_tool(await client.call_tool(tool, kwargs))
     if not isinstance(data, dict) or data.get("status") != status:
-        known = ("success", "error", "timeout", "partial", "unverified", "blocked", "conflict", "stale", "requires_focus")
+        known = ("success", "error", "timeout", "partial", "unverified", "blocked", "conflict", "stale", "input_move_timeout")
         code = (data.get("code") or data.get("status")) if isinstance(data, dict) else None
         safe = code if code in known else "unknown"
         raise Failure(f"{tool}: expected {status}, got {safe} (isError={is_error})")
@@ -142,7 +142,7 @@ class Tab:
         check(not {"_native", "_hidden", "_before_summary", "lines"}.intersection(data), "internal receipt leaked")
         if reject != "paused":
             check(data["tab_id"] == self.id, "unexpected act target")
-        if reject in {"stale", "blocked", "unverified", "conflict", "requires_focus"}:
+        if reject in {"stale", "blocked", "unverified", "conflict"}:
             check(data.get("code") == reject, f"{name}: expected {reject}")
         elif reject:
             check(re.search(reject, data.get("error", ""), re.I), f"{name}: expected {reject} reason")
@@ -296,9 +296,13 @@ async def monitor(t):
 
 async def late_overlay(t):
     await t.batch([mouse("mouseMoved", 2, 2)])
+    await check_late_overlay(t)
+
+
+async def check_late_overlay(t):
     await t.verify("(e2e.$('mask').hidden = true, e2e.hit('under')[0] === 'under')", "late overlay precondition")
     await t.observe()
-    await t.js("(e2e.$('under').onmouseover = event => { e2e.entered = event.isTrusted; "
+    await t.js("(e2e.entered = false, e2e.$('under').onmouseover = event => { e2e.entered = event.isTrusted; "
                "e2e.$('mask').hidden = false; }, true)")
     await t.act("Covered", reject="blocked")
     await t.verify("e2e.entered && e2e.hit('under')[0] === 'mask' && "
@@ -411,11 +415,15 @@ async def fill_samples(t, label):
 async def hidden_inputs(t):
     await t.observe()
     count, mouse, keys = await t.js("[e2e.count, e2e.pointerEvents, e2e.keys.length]")
-    for name, action in (("Count", "click"), ("Menu", "hover")):
-        refused = await t.act(name, action, reject="requires_focus")
-        check("browser_focus_tab" in refused["error"], "missing explicit focus guidance")
-        await t.verify(f"e2e.pointerEvents === {mouse} && e2e.count === {count} && e2e.trusted === {count} && "
-                       "document.hidden && e2e.changes === 1", f"background {action} dispatched or took focus")
+    await t.act("Count")
+    await t.verify(f"e2e.pointerEvents > {mouse} && e2e.count === {count + 1} && e2e.trusted === {count + 1} && "
+                   "document.hidden && e2e.changes === 1 && !e2e.menuOpen()", "background click count, trust or visibility")
+    await t.js("(e2e.$('hover').onmouseenter = event => { e2e.hoverTrusted = event.isTrusted; }, true)")
+    await t.act("Menu", "hover")
+    await t.verify("e2e.hoverTrusted && e2e.menuOpen() && document.hidden && e2e.changes === 1",
+                   "background hover trust, CSS menu or visibility")
+    await check_late_overlay(t)
+    await t.observe()
     await t.act("Text", "press", "Tab")
     await t.verify(f"e2e.keys.length === {keys + 1} && e2e.keys.at(-1).join() === 'Tab,true' && "
                    "document.activeElement === e2e.$('choice')", "background Tab trust or focus movement")
@@ -423,7 +431,7 @@ async def hidden_inputs(t):
     await t.act("Scroll", "scroll", "top")
     await t.verify("e2e.$('box').scrollTop === 0 && scrollY === 0 && document.hidden && e2e.changes === 1",
                    "background scroll target or visibility")
-    print("  PASS hidden click/hover require focus; no pointer input; trusted Tab and local scroll")
+    print("  PASS hidden trusted click, CSS hover, late obstruction, trusted Tab and local scroll without activation")
 
 
 async def focus_and_click(t):

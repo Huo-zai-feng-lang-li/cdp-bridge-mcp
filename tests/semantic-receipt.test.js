@@ -284,24 +284,20 @@ test('visibility is live at preparation and remains internal to act', async () =
   }
 });
 
-test('a tab hidden after preparation blocks pointer dispatch but not keyboard input', async () => {
+test('a newly hidden tab revalidates the original point and still rejects an overlay', async () => {
   for (const kind of ['click', 'hover', 'press']) {
     const { action, document } = await session([new FakeElement('button')]);
     document.hidden = false;
     const act = action(kind, 'Enter');
-    assert.equal((await act())._hidden, false);
+    const prepared = await act();
+    assert.equal(prepared._hidden, false);
     document.hidden = true;
     const check = await act('revalidate');
-    if (kind === 'press') {
-      assert.equal(check.status, 'success');
-      assert.equal(check._native.key, 'Enter');
-    } else {
-      assert.equal(check.status, 'error');
-      assert.equal(check.code, 'requires_focus');
-      assert.equal(check.requires_observe, true);
-      assert.match(check.error, /browser_focus_tab.*browser_observe/);
-      assert.equal('_native' in check, false);
-    }
+    assert.equal(check.status, 'success');
+    assert.deepEqual(check._native, prepared._native);
+    if (kind === 'hover') assert.equal(check._hidden, true);
+    document.elementFromPoint = () => new FakeElement('div');
+    assert.equal((await act('revalidate')).code, 'blocked');
   }
 });
 

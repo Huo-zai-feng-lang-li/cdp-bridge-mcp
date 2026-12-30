@@ -284,14 +284,18 @@ async def browser_act(page_revision: str, ref: str, action: str, tab_id: str = "
             Even at 0, fill briefly waits to detect a reverted value. Use browser_wait for later effects.
 
     References expire after 60 seconds and may become stale sooner. Observe again on stale or
-    requires_observe. Check the page before retrying an unverified action.
+    requires_observe. Click and hover work without activating the tab; background mouse movement
+    can take several seconds. Check the page after a timeout or unverified action; do not replay it.
     """
     def _run(d, sessions, token):
         session_id, _ = _select_tab(d, sessions, token, tab_id)
+        # The extension alone knows visibility. Allow its 15s background budget plus cleanup and transport.
+        settle = max(0, min(wait_ms, 5000)) / 1000
+        timeout = 18 + settle if action in ("click", "hover") else max(10, 8 + settle)
         result = _extension_command(
             d, {"cmd": "semantic", "method": "act", "page_revision": page_revision,
                 "ref": ref, "action": action, "value": value, "wait_ms": wait_ms},
-            tab_id=session_id, timeout=max(10, min(wait_ms, 5000) / 1000 + 8), token=token,
+            tab_id=session_id, timeout=timeout, token=token,
         )
         return json.dumps(result, ensure_ascii=False, default=str)
     return await _run_tool(_run)

@@ -172,6 +172,7 @@
       transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.24s linear,
         outline-color 0.25s ease;
     }
+    .hud-spotlight, .hud-frame.is-working { --hud-edge: 125 190 255; }
     @media (prefers-reduced-motion: no-preference) {
       .hud-frame.is-working {
         outline: none;
@@ -193,8 +194,8 @@
         position: absolute;
         inset: 0;
         transform-origin: top;
-        --crest: transparent 24%, rgb(var(--hud-edge) / 0.14) 38%, rgb(55 220 194 / 0.5) 50%,
-          rgb(178 255 227 / 0.7) 57%, rgb(16 181 184 / 0.4) 68%, transparent 90%;
+        --crest: transparent 24%, rgb(var(--hud-edge) / 0.14) 38%, rgb(148 210 255 / 0.5) 50%,
+          rgb(224 243 255 / 0.7) 57%, rgb(96 165 250 / 0.4) 68%, transparent 90%;
         background:
           radial-gradient(ellipse 70% 150% at 30% -60%, var(--crest)),
           radial-gradient(ellipse 52% 105% at 76% -32%, var(--crest)),
@@ -261,6 +262,7 @@
       from { opacity: 0; transform: translateX(-50%) translateY(-8px); }
     }
     @starting-style { .hud-pill.is-visible { opacity: 0; } }
+    .hud-pill.is-working { --hud-tint: 165 214 255; }
     .hud-pill.is-paused, .hud-pill[data-outcome="unverified"] {
       --hud-tint: 252 211 77;
       border-color: rgb(var(--hud-tint) / 0.32);
@@ -390,10 +392,10 @@
       z-index: 2147483646;
       pointer-events: none;
       border-radius: 8px;
-      color: rgb(16 185 129);
-      border: 1px solid rgb(16 185 129 / 0.6);
-      background: rgb(16 185 129 / 0.05);
-      box-shadow: 0 0 0 1px rgb(16 185 129 / 0.1), 0 0 18px rgb(16 185 129 / 0.14);
+      color: rgb(var(--hud-edge));
+      border: 1px solid rgb(var(--hud-edge) / 0.6);
+      background: rgb(var(--hud-edge) / 0.05);
+      box-shadow: 0 0 0 1px rgb(var(--hud-edge) / 0.1), 0 0 18px rgb(var(--hud-edge) / 0.14);
       opacity: 0; visibility: hidden;
       transition: opacity 0.18s ease-out, visibility 0.18s linear;
       --lock: cdpLock;

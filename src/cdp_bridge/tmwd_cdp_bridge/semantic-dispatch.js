@@ -129,31 +129,33 @@ function inputFailure(stage, error) {
   return { ok: true, data: { ...data, stage, reason } };
 }
 
-// Hidden Chromium tabs can stall the mouse queue forever; keyboard events remain usable.
+// A hidden tab can take ~5s to acknowledge mouseMoved. Never focus it or replay a late move.
 async function checkPointerTab(ctx, hidden = false) {
   const { tabId, deadline } = ctx;
-  if (!hidden) {
-    try {
-      const tab = await beforeDeadline(deadline, 500, () => chrome.tabs.get(tabId));
-      if (pausedTabs.has(tabId)) return pausedErrorResponse(tabId);
-      if (tab?.active === true) return null;
-    } catch (error) {
-      return inputFailure('visibility', error);
+  try {
+    const tab = await beforeDeadline(deadline, 500, () => chrome.tabs.get(tabId));
+    if (pausedTabs.has(tabId)) return pausedErrorResponse(tabId);
+    if (typeof tab?.active !== 'boolean') throw new Error('Missing tab state');
+    if (Date.now() >= deadline) throw new DeadlineError('Pointer input deadline expired');
+    if (hidden || !tab.active) {
+      ctx.moveLimit = 8000;
+      ctx.deadline = ctx.backgroundDeadline;
     }
+    return null;
+  } catch (error) {
+    return inputFailure('visibility', error);
   }
-  return { ok: true, data: actionError('requires_focus',
-    'Pointer input needs a visible, active tab. Use browser_focus_tab when appropriate, then observe the page again.') };
 }
 
 async function deliverInput(ctx, prepared, plan) {
-  const { tabId, deadline, request } = ctx;
+  const { tabId, request } = ctx;
   const bounds = prepared.target_before?.bounds;
   if (bounds) await withTimeout(notifyTabHud(tabId, { phase: 'spotlight', bounds }), 100);
   if (pausedTabs.has(tabId)) return pausedErrorResponse(tabId);
   if (request.action === 'click') {
     const denied = await checkPointerTab(ctx);
     if (denied) return denied;
-    try { await sendNative(tabId, plan.method, plan.move, deadline); }
+    try { await sendNative(tabId, plan.method, plan.move, ctx.deadline, ctx.moveLimit); }
     catch (error) { return inputFailure('move', error); }
   }
   // Moving the pointer can synchronously open a menu over the candidate.
@@ -166,11 +168,11 @@ async function deliverInput(ctx, prepared, plan) {
   if (!same) return { ok: true, data: actionError('blocked', 'Target changed before dispatch. Observe the page again.') };
   if (pausedTabs.has(tabId)) return pausedErrorResponse(tabId);
   if (plan.move) {
-    const denied = await checkPointerTab(ctx);
+    const denied = await checkPointerTab(ctx, check._hidden);
     if (denied) return denied;
   }
   try {
-    await commitNative(tabId, plan, deadline);
+    await commitNative(tabId, plan, ctx.deadline, ctx.moveLimit);
   } catch (error) {
     return inputFailure('commit', error);
   }
@@ -178,13 +180,13 @@ async function deliverInput(ctx, prepared, plan) {
 }
 
 async function dispatchInput(ctx, prepared, plan) {
-  const { tabId, deadline } = ctx;
+  const { tabId } = ctx;
   if (pausedTabs.has(tabId)) return pausedErrorResponse(tabId);
   if (plan.move) {
     const denied = await checkPointerTab(ctx, prepared._hidden);
     if (denied) return denied;
   }
-  const budget = Math.min(2000, deadline - Date.now());
+  const budget = Math.min(2000, ctx.deadline - Date.now());
   if (budget <= 0) return { ok: false, error: 'Native input deadline expired' };
   const attach = await withTimeout(chrome.debugger.attach({ tabId }, '1.3'), budget);
   if ('error' in attach) return { ok: false, error: 'Unable to attach debugger for native input' };
@@ -265,8 +267,10 @@ async function handleSemantic(msg, sender, batchDeadline) {
   if (method === 'act' && pausedTabs.has(tabId)) return pausedErrorResponse(tabId);
   const request = method === 'observe' ? { method, limit } : { method, limit, action, page_revision, ref, value, native: true };
   const waitMs = method === 'act' ? semanticWaitMs(msg) : 0;
-  const deadline = Math.min(batchDeadline ?? Infinity, Date.now() + waitMs + (method === 'act' ? 8000 : 9500));
-  const run = () => runSemantic({ tabId, request, deadline, waitMs });
+  const start = Date.now();
+  const deadline = Math.min(batchDeadline ?? Infinity, start + waitMs + (method === 'act' ? 8000 : 9500));
+  const backgroundDeadline = Math.min(batchDeadline ?? Infinity, start + waitMs + 15000);
+  const run = () => runSemantic({ tabId, request, deadline, backgroundDeadline, waitMs });
   // A batch already owns all its write locks in ascending tab order.
   return batchDeadline !== undefined || method === 'observe' ? run() : withDebuggerLock(tabId, run);
 }

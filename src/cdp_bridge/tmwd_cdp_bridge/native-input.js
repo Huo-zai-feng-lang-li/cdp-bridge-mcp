@@ -147,13 +147,13 @@ async function beforeDeadline(deadline, limit, operation) {
   return result.value;
 }
 
-async function sendNative(tabId, method, params, deadline) {
-  const result = await beforeDeadline(deadline, 1500, () => chrome.debugger.sendCommand({ tabId }, method, params));
+async function sendNative(tabId, method, params, deadline, limit = 1500) {
+  const result = await beforeDeadline(deadline, limit, () => chrome.debugger.sendCommand({ tabId }, method, params));
   if (result?.error) throw new Error('Input command failed');
 }
 
-async function commitNative(tabId, plan, deadline) {
-  if (!plan.down) return sendNative(tabId, plan.method, plan.move, deadline);
+async function commitNative(tabId, plan, deadline, moveLimit) {
+  if (!plan.down) return sendNative(tabId, plan.method, plan.move, deadline, moveLimit);
   if (Date.now() >= deadline) throw new Error('Input deadline expired before down');
   // Once a down may have reached Chrome, release once even on pause, timeout or a rejected ack.
   try {

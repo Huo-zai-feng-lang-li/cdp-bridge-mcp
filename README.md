@@ -74,7 +74,10 @@ codex mcp add cdp-bridge uvx cdp-bridge@latest
 ### 操作与人工接管
 
 - 先观察，再用同一 `page_revision` 和控件 `ref` 执行动作。识别结果优先列出视口内控件，不包含扩展自己的暂停按钮。`truncated: true` 表示仍有未列出的控件，可滚动后重新观察。
-- `click`、`hover`、`press` 通过浏览器原生 CDP 输入执行，依赖调试器可用。`click` / `hover` 需要目标标签当前可见；隐藏标签会直接返回 `requires_focus`，且不会发送鼠标事件。由使用者决定是否用 `browser_focus_tab` 切到该标签（会真实切换并聚焦窗口，用户看得见），再 `browser_observe` 继续。`press`、`fill`、`scroll` 可在后台标签使用。需要悬停的菜单先 `hover`，再确认菜单出现。遇到遮挡先处理遮挡，不要用脚本补点。文本输入用 `fill`。
+- `click`、`hover`、`press` 通过浏览器原生 CDP 输入执行，依赖调试器可用。`browser_act` 可直接操作后台标签，不会主动切换标签或聚焦窗口。文本输入用 `fill`。
+- 后台鼠标移动可能需要约 5 秒，`wait_ms=0` 也不会跳过它。`click` 会先移动指针，再复查原位置；如果悬停弹出的菜单挡住目标，就停止点击。需要菜单时先 `hover`，确认菜单出现后再操作。
+- 从未显示过的后台新标签可能只收到鼠标移动，没有收到点击。若返回 `unverified`，请先核对页面实际结果，勿自动补点。能预先安排时，先让页面显示一次，再转到后台。
+- 跨标签并行时，分别传各自的 `tab_id`、`page_revision` 和 `ref`，并发发起独立的 `browser_act` 请求。同一标签的动作会排队，`browser_batch` 内的命令仍按顺序执行。
 - 人要接手时，先在页面提示条或扩展面板暂停当前标签页。暂停阻止后续操作（包括对该标签的写入、关闭、导航和强制聚焦），不撤销已发出的输入；只读的 `browser_observe` 仍可用。恢复由人操作，恢复后重新观察再继续。
 - 动作完成不等于业务完成。对保存、支付等操作，用 `browser_wait` 等待明确的页面结果。出现 `requires_observe: true` 或操作结果不明时，重新读取页面，不要自动重试提交。
 - 启用页面提醒时，正在操作的标签会在标签条标题前显示 `[AI 操作中]`，人工暂停显示 `[AI 暂停]`。提醒淡出后恢复原网页标题，网页自己改标题不会被旧快照覆盖；工具返回的标题已去掉内部前缀。扩展图标同时显示最近操作的标签数，动作结束后保留约 1.5 秒再收起。连续快速操作时，胶囊文字约每 0.7 秒最多更新一次，短操作合并为“连续操作”，最后一次结束后约 0.55 秒显示最终结果，不再逐步闪烁；真正动作不等待。错误、未确认和人工暂停立即提示。关闭“操作边缘提醒”后不再加标题前缀，但已暂停页面仍保留恢复入口。
@@ -92,7 +95,7 @@ codex mcp add cdp-bridge uvx cdp-bridge@latest
 - `browser_execute_js` 默认启用短时 DOM 变化监控，不承诺捕获之后的异步更新。纯读取或高频调用传 `no_monitor: true`。纯 JSON 数组/对象字符串按 JS 字面量求值，含 `cmd` 的 JSON 对象仍按扩展/CDP 指令路由。
 - `browser_act` 的 `wait_ms` 默认 80ms，显式的 `0` 跳过普通等待，但填写仍有短暂回读保护。`fill` 对原生非法值回滚且不派发 `input/change`；写入后若被框架还原，按未确认处理。原生单选 `<select>` 可填 option 的 value 或标签。`scroll` 优先滚动最近的可滚动容器。
 - `browser_wait` 遇到 JS 语法错误（`SyntaxError`）立即返回 `status: "error"`，正常等待条件未满足才返回 `status: "timeout"`；选定标签后至少探测 1 次（`timeout=0` 仍为单次探测）。
-- 检查 JSON `status`（`success` / `error` / `timeout` / `partial`）；非成功结果会设置 MCP `isError: true`。`browser_act` 的 `code` 可进一步说明原因：`stale` 重新观察，`blocked` 检查遮挡或焦点，`conflict` 等待人工编辑结束，`unverified` 先核对实际结果，`requires_focus` 先按来源切到前台并重新观察。
+- 检查 JSON `status`（`success` / `error` / `timeout` / `partial`）；非成功结果会设置 MCP `isError: true`。`browser_act` 的 `code` 可进一步说明原因：`stale` 重新观察，`blocked` 检查遮挡或焦点，`conflict` 等待人工编辑结束。`input_move_timeout` 表示点击前的移动未及时确认，指针仍可能稍后移动；遇到超时或 `unverified`，先核对页面，不要自动重试或用脚本补点。
 - 隐私：`browser_scan`（HTML 与纯文本）和 `browser_observe` 均不输出 `password` 输入框的值。严格 CSP（禁止 `unsafe-eval`）页面下脚本执行类工具会自动通过 CDP `Runtime.evaluate` 回退执行。
 
 ## 本地运行与测试

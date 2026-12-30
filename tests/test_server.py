@@ -112,6 +112,22 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 sent = json.loads(self.driver.execute_js.call_args.args[0])
                 self.assertEqual(sent["wait_ms"], 80 if wait is None else wait)
 
+    async def test_pointer_timeout_covers_background_action_and_settle_without_replaying(self):
+        self.driver.execute_js.return_value = {"timed_out": True}
+        for action in ("click", "hover", "press"):
+            for wait_ms in (0, 5000):
+                with self.subTest(action=action, wait_ms=wait_ms):
+                    self.driver.reset_mock()
+                    result = await self.call_tool(server.browser_act, "v", "r", action, tab_id="11", wait_ms=wait_ms)
+                    self.assertEqual(result["status"], "timeout")
+                    self.driver.execute_js.assert_called_once()
+                    self.assert_route("11")
+                    timeout = self.driver.execute_js.call_args.kwargs["timeout"]
+                    if action == "press":
+                        self.assertEqual(timeout, max(10, 8 + wait_ms / 1000))
+                    else:
+                        self.assertGreater(timeout, 15 + wait_ms / 1000)
+
     async def test_scan_and_execute_use_pinned_target_even_with_stale_default(self):
         self.ctx.default_session_id = "99"
         with patch.object(server.simphtml, "get_html", return_value="page") as scan:

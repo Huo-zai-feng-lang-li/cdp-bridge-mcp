@@ -495,9 +495,6 @@ async function semanticPageOperation(request) {
     if (error) return error;
     const pending = target.pending;
     if (pending?.action !== action || !pending.native) return fail('stale', 'No prepared input.');
-    if (document.hidden && (action === 'click' || action === 'hover')) {
-      return fail('requires_focus', 'Target tab is hidden. Call browser_focus_tab, then browser_observe again.');
-    }
     const native = pending.native;
     if (action === 'press') {
       if (!pointFor(target.el)) return blocked();
@@ -509,7 +506,7 @@ async function semanticPageOperation(request) {
       if (x >= innerWidth || y >= innerHeight || !hitAt(target.el, x, y)) return blocked();
       if (action === 'click') store.click = { el: target.el, pending, until: Date.now() + 500 };
     }
-    return { status: 'success', _native: native };
+    return { status: 'success', _native: native, _hidden: document.hidden };
   };
   const fill = (el, plan) => {
     // Focus handlers can edit the field, remap options, or tighten constraints.

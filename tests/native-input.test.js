@@ -87,7 +87,7 @@ function driver(overrides = {}) {
       async sendCommand({ tabId }, method, params) {
         events.push(params.type);
         sent.push({ tabId, method, params });
-        return overrides.send?.(params.type, pause);
+        return overrides.send?.(params.type, pause, tabId);
       }
     },
     scripting: { async executeScript(details) {
@@ -384,18 +384,21 @@ test('a failed page preparation is not misreported as an overlay; an uncertain f
   }
 });
 
-test('hidden document or inactive tab rejects pointer input before attach without exposing internal flags', async () => {
+test('hidden document or inactive tab uses one native move, without exposing internal flags', async () => {
   for (const action of ['click', 'hover']) {
     for (const hidden of [true, false]) {
       const h = driver({ act: r => ({ ...r, _hidden: hidden }), getTab: async () => ({ active: hidden }) });
+      h.ctx.chrome.tabs.update = () => h.events.push('activate');
+      h.ctx.chrome.windows = { update: () => h.events.push('activate') };
       const { data } = await h.act(action);
-      assert.equal(data.status, 'error');
-      assert.equal(data.code, 'requires_focus');
-      assert.match(data.error, /browser_focus_tab/);
-      assert.equal(data.requires_observe, true);
+      assert.equal(data.status, 'success');
+      assert.equal(h.events.includes('activate'), false);
       assert.ok(!('_hidden' in data || '_native' in data));
-      assert.deepEqual(h.events, ['start', 'act', 'end']);
-      assert.equal(h.hud.at(-1).outcome, 'error');
+      assert.ok(h.sent.every(e => e.tabId === 1 && e.method === 'Input.dispatchMouseEvent'));
+      assert.deepEqual(h.sent.map(e => e.params.type), action === 'click'
+        ? ['mouseMoved', 'mousePressed', 'mouseReleased'] : ['mouseMoved']);
+      assert.equal(h.timers.filter(ms => ms === 8000).length, 1);
+      if (action === 'click') assert.ok(h.events.indexOf('revalidate') > h.events.indexOf('mouseMoved'));
     }
   }
 });
@@ -410,16 +413,111 @@ test('a hidden page keeps keyboard, fill and scroll independent of the mouse gua
   assert.deepEqual(h.sent.map(e => e.params.type), ['rawKeyDown', 'keyUp']);
 });
 
-test('tab switches during preview or final hit checks stop pointer input without replay', async () => {
-  for (const [action, switchAt, sent] of [['click', 2, []], ['click', 3, ['mouseMoved']], ['hover', 2, []]]) {
+test('a tab switch during preview or revalidation does not retarget or replay input', async () => {
+  for (const [action, switchAt] of [['click', 2], ['click', 3], ['hover', 2]]) {
     let n = 0;
     const h = driver({ getTab: async () => ({ active: ++n < switchAt }) });
     const { data } = await h.act(action);
-    assert.equal(data.code, 'requires_focus');
-    assert.deepEqual(h.sent.map(e => e.params.type), sent);
-    assert.deepEqual(h.events.slice(-2), ['detach', 'end']);
+    assert.equal(data.status, 'success');
+    assert.ok(h.sent.every(e => e.tabId === 1));
+    assert.deepEqual(h.sent.map(e => e.params.type), action === 'click'
+      ? ['mouseMoved', 'mousePressed', 'mouseReleased'] : ['mouseMoved']);
+    assert.equal(h.timers.includes(8000), switchAt === 2);
   }
+  const minimized = driver({ revalidate: r => ({ ...r, _hidden: true }) });
+  assert.equal((await minimized.act('hover')).data.status, 'success');
+  assert.ok(minimized.timers.includes(8000));
   const missing = driver({ getTab: async () => { throw new Error('Tab closed'); } });
   assert.equal((await missing.act()).data.code, 'input_visibility_document_unavailable');
   assert.equal(missing.sent.length, 0);
+});
+
+test('background move timeout stops click or marks hover unverified, even if an ack arrives late', async () => {
+  for (const action of ['click', 'hover']) {
+    let acknowledge;
+    const h = driver({
+      getTab: async () => ({ active: false }),
+      send: () => new Promise(resolve => { acknowledge = resolve; }),
+      timeout: ms => ms === 8000 ? 5 : ms
+    });
+    const { data } = await h.act(action);
+    assert.equal(data.code, action === 'click' ? 'input_move_timeout' : 'unverified');
+    assert.equal(data.reason, 'timeout');
+    assert.equal(data.requires_observe, true);
+    acknowledge();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.sent.map(e => e.params.type), ['mouseMoved']);
+    assert.deepEqual(h.events.slice(-2), ['detach', 'end']);
+  }
+});
+
+test('background move can outlast the foreground budget, never a tighter batch deadline', async () => {
+  for (const batchDeadline of [undefined, 8000]) {
+    let now = 0;
+    const h = driver({
+      act: result => { now += 1600; return { ...result, _hidden: true }; },
+      attach: () => { now += 1600; },
+      send: type => { if (type === 'mouseMoved') now += 5050; }
+    });
+    h.ctx.Date = { now: () => now };
+    const { data } = await h.ctx.handleSemantic({ tabId: 1, method: 'act', action: 'click', wait_ms: 0 }, {}, batchDeadline);
+    if (batchDeadline === undefined) {
+      assert.equal(data.status, 'success');
+      assert.deepEqual(h.sent.map(e => e.params.type), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+    } else {
+      assert.ok(h.timers.includes(4800));
+      assert.equal(data.code, 'input_revalidate_timeout');
+      assert.deepEqual(h.sent.map(e => e.params.type), ['mouseMoved']);
+    }
+  }
+});
+
+test('lost background mouse-down acknowledgement still releases exactly once on the short budget', async () => {
+  const h = driver({
+    getTab: async () => ({ active: false }),
+    send: type => { if (type === 'mousePressed') return new Promise(() => {}); },
+    timeout: ms => ms === 1500 ? 5 : ms
+  });
+  const { data } = await h.act();
+  assert.equal(data.code, 'unverified');
+  assert.equal(data.reason, 'timeout');
+  assert.deepEqual(h.sent.map(e => e.params.type), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+  assert.deepEqual(h.events.slice(-2), ['detach', 'end']);
+});
+
+test('background click still stops after a menu opens, a target expires or the user takes over', async () => {
+  for (const code of ['blocked', 'stale', 'paused']) {
+    const h = driver({
+      getTab: async () => ({ active: false }),
+      send: (_, pause) => { if (code === 'paused') pause(); },
+      revalidate: r => code === 'paused' ? r : { status: 'error', code, requires_observe: true }
+    });
+    const response = await h.act();
+    if (code === 'paused') assert.match(response.error, /paused/);
+    else assert.equal(response.data.code, code);
+    assert.deepEqual(h.sent.map(e => e.params.type), ['mouseMoved']);
+    assert.deepEqual(h.events.slice(-2), ['detach', 'end']);
+  }
+});
+
+test('a pending background move locks only its own tab, through recheck and release', async () => {
+  const { promise: gate, resolve: release } = Promise.withResolvers();
+  const { promise: started, resolve: arrived } = Promise.withResolvers();
+  const h = driver({
+    getTab: async () => ({ active: false }),
+    send: async (type, _, tabId) => {
+      if (type === 'mouseMoved' && tabId === 1) { arrived(true); await gate; }
+    }
+  });
+  const first = h.act();
+  assert.equal(await Promise.race([started, first]), true, 'first move was not sent');
+  const queued = h.act('hover');
+  try {
+    const other = await h.act('hover', '', 0, 2);
+    assert.equal(other.data.status, 'success');
+    assert.deepEqual(h.requests.filter(item => item.req.method === 'act').map(item => item.target.tabId), [1, 2]);
+  } finally { release(); }
+  for (const result of await Promise.all([first, queued])) assert.equal(result.data.status, 'success');
+  assert.deepEqual(h.sent.map(e => [e.tabId, e.params.type]), [[1, 'mouseMoved'], [2, 'mouseMoved'],
+    [1, 'mousePressed'], [1, 'mouseReleased'], [1, 'mouseMoved']]);
 });
