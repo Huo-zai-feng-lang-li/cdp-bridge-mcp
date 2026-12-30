@@ -43,6 +43,22 @@ function reloadExtension() {
   chrome.runtime.reload();
 }
 
+// After an extension reload, tabs opened in the reload window can lack a content script context.
+// When the HUD send finds no receiving end, re-inject once and retry the message.
+const hudReinjectCooling = new Set();
+
+async function ensureHudContentScript(id) {
+  if (hudReinjectCooling.has(id) || extensionTabIds.has(id)) return false;
+  hudReinjectCooling.add(id);
+  setTimeout(() => hudReinjectCooling.delete(id), 800);
+  try {
+    await chrome.scripting?.executeScript?.({ target: { tabId: id }, files: ['config.js', 'content.js'] });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function notifyTabHud(tabId, payload) {
   const id = Number(tabId);
   if (!Number.isInteger(id) || id <= 0) return;
@@ -61,7 +77,13 @@ function notifyTabHud(tabId, payload) {
   }
   try {
     const p = chrome.tabs?.sendMessage?.(id, { type: 'cdp_bridge_hud', ...payload }, { frameId: 0 });
-    return p?.catch?.(() => {});
+    const handled = p?.catch?.(async () => {
+      if (!(await ensureHudContentScript(id))) return;
+      try {
+        await chrome.tabs?.sendMessage?.(id, { type: 'cdp_bridge_hud', ...payload }, { frameId: 0 });
+      } catch (_) {}
+    });
+    return handled;
   } catch (_) {}
 }
 
@@ -123,7 +145,10 @@ async function handleExtMessage(msg, sender) {
 
   if (msg.cmd === 'hud_pause_get') {
     const tabId = Number(msg.tabId === undefined ? sender?.tab?.id : msg.tabId);
-    return { ok: true, data: { paused: pausedTabs.has(tabId) } };
+    const data = { paused: pausedTabs.has(tabId) };
+    // A new document may have missed the start notification for an in-flight command.
+    if (sender?.tab?.id === tabId) data.activeCount = activeTabOps.get(tabId) || 0;
+    return { ok: true, data };
   }
   if (msg.cmd === 'hud_pause_set') {
     const tabId = Number(msg.tabId === undefined ? sender?.tab?.id : msg.tabId);

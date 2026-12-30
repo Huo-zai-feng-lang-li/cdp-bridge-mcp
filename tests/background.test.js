@@ -584,6 +584,21 @@ test('disable_dialogs captures console.error, keeps console passthrough, tracks 
   assert.equal(logs[0].message, 'e-10');
 });
 
+test('a newly loaded HUD can recover only its own in-flight count without replaying actions', async () => {
+  const h = harness();
+  const snapshot = async id => (await h.context.handleExtMessage({ cmd: 'hud_pause_get' }, { tab: { id } })).data;
+  assert.equal((await snapshot(2)).activeCount, 0);
+  h.context.notifyTabHud(2, { phase: 'start' });
+  h.context.notifyTabHud(2, { phase: 'start' });
+  assert.equal((await snapshot(1)).activeCount, 0);
+  assert.equal((await snapshot(2)).activeCount, 2);
+  h.context.notifyTabHud(2, { phase: 'end' });
+  assert.equal((await snapshot(2)).activeCount, 1);
+  h.chrome.tabs.onRemoved.listener(2);
+  assert.equal((await snapshot(2)).activeCount, 0);
+  assert.equal(h.calls.execute.length + h.calls.attach.length, 0);
+});
+
 test('hud notifications emit on semantic act with bounds and pause blocks tab writes until resumed', async () => {
   const sendCalls = [];
   const h = harness({ executeResult: semanticReply });
@@ -627,6 +642,23 @@ test('hud notifications emit on semantic act with bounds and pause blocks tab wr
   h.chrome.tabs.onRemoved.listener(2);
   const afterClose = await h.context.handleExtMessage({ cmd: 'hud_pause_get', tabId: 2 }, {});
   assert.equal(afterClose.data.paused, false);
+});
+
+test('hud send without a receiver re-injects the content script and retries once', async () => {
+  const h = harness({ executeResult: details => (details.files ? [] : semanticReply(details)) });
+  const sends = [];
+  h.chrome.tabs.sendMessage = async (tabId, msg) => {
+    sends.push({ tabId, msg });
+    if (sends.length === 1) throw new Error('Could not establish connection. Receiving end does not exist.');
+  };
+  const ok = await h.context.handleSemantic(click, {});
+  assert.equal(ok.ok, true);
+  for (const _ of [0, 1, 2]) await new Promise(resolve => setImmediate(resolve));
+  const inject = h.calls.execute.filter(e => e.files);
+  assert.equal(inject.length, 1);
+  assert.deepEqual([...inject[0].files].map(String), ['config.js', 'content.js']);
+  assert.equal(inject[0].target.tabId, 2);
+  assert.deepEqual(sends.map(s => s.msg.phase), ['start', 'start', 'spotlight', 'end']);
 });
 
 test('mixed CDP and semantic batch owns each debugger once and cannot interleave a pending act', async () => {

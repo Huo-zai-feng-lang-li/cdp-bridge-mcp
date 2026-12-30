@@ -194,7 +194,7 @@ test('hud lazily mounts on activity start, renders edge frame & pill, and fades 
   assert.ok(!spotlight.classList.contains('is-visible'));
 });
 
-test('only the active edge markers scan, leaving a square, static frame for reduced motion', () => {
+test('four soft edge waves swell inward only when working and motion is allowed', () => {
   const p = page();
   p.init({});
   p.sendHud({ phase: 'start' });
@@ -205,14 +205,24 @@ test('only the active edge markers scan, leaving a square, static frame for redu
   assert.match(frame, /border-radius: 0;/);
   assert.match(frame, /outline: 1px solid rgb\(var\(--hud-edge\)/);
   assert.doesNotMatch(frame, /animation|box-shadow|filter/);
-  const scan = css.split('@media (prefers-reduced-motion: no-preference) {')[1].split('\n    }')[0];
-  const active = '.hud-frame.is-visible:not(.is-paused)[data-outcome=""]';
-  for (const part of ['::before', '::after']) assert.ok(scan.includes(active + part));
-  assert.match(scan, /animation: cdpScanX [^;]+linear [^;]+infinite/);
-  assert.match(scan, /animation: cdpScanY [^;]+linear [^;]+infinite/);
-  assert.match(scan, /transform: translateX\(100vw\)/);
-  assert.match(scan, /transform: translateY\(100vh\)/);
-  assert.doesNotMatch(scan, /opacity|filter|box-shadow/);
+  assert.deepEqual(p.part('frame').children.map(node => node.className),
+    ['hud-wave top', 'hud-wave right', 'hud-wave bottom', 'hud-wave left']);
+  const waves = css.split('@media (prefers-reduced-motion: no-preference) {')[1].split('\n    }')[0];
+  for (const part of ['::before', '::after']) assert.ok(waves.includes('.hud-frame.is-working .hud-wave' + part));
+  assert.match(waves, /height: clamp\([^;]+vmin, \d+px\)/);
+  for (const [side, angle] of [['right', 90], ['bottom', 180], ['left', -90]]) {
+    const strip = waves.split(`.hud-wave.${side} {`)[1].split('}')[0];
+    assert.ok(strip.includes(`rotate(${angle}deg)`));
+  }
+  assert.match(waves, /radial-gradient\(ellipse [^;]+var\(--crest\)/);
+  assert.match(waves, /animation: cdpSwell [^;]+var\(--phase\) infinite/);
+  assert.equal(waves.match(/--phase: -[\d.]+s;/g)?.length, 4);
+  assert.match(waves, /animation-delay: calc\(var\(--phase\) - [\d.]+s\)/);
+  const motion = waves.split('@keyframes cdpSwell')[1];
+  assert.match(motion, /from \{[^}]*scaleY\(0\./);
+  assert.match(motion, /to \{[^}]*opacity: 0;[^}]*scaleY\(1\./);
+  assert.doesNotMatch(waves, /border:|box-shadow:|filter:|scale\(/);
+  assert.doesNotMatch(motion, /inset:|background:|mask-image:/);
   assert.match(css, /prefers-reduced-motion: reduce[^}]*transition: none/);
 });
 
@@ -878,6 +888,46 @@ test('native bridge edits route to the attribution callback, including cleanup o
   delete p.context.__cdpBridgeOwnEdit;
   edit(p, target, 'input');
   assert.equal(p.context.__cdpBridgeIsEditing(target), true);
+});
+
+test('the HUD subscribes at document start and recovers a command already underway', async () => {
+  const manifest = JSON.parse(readFileSync(join(extension, 'manifest.json'), 'utf8'));
+  const hud = manifest.content_scripts.find(entry => entry.js.includes('content.js'));
+  assert.equal(hud.run_at, 'document_start');
+  const p = page(content, () => ({ ok: true, data: { paused: false, activeCount: 2 } }), { noRoot: true });
+  p.init({});
+  await tick();
+  assert.equal(p.hud(), undefined);
+  p.document.documentElement = p.root;
+  p.document.emit('DOMContentLoaded');
+  assert.ok(p.part('frame')?.classList.contains('is-working'));
+  assert.match(p.document.title, /AI 操作中/);
+  p.sendHud({ phase: 'end', activeCount: 1 });
+  p.advance(800);
+  assert.ok(p.part('pill').classList.contains('is-working'));
+  p.sendHud({ phase: 'end', activeCount: 0 });
+  p.flushTimers();
+  assert.equal(p.document.title, 'Fixture');
+  assert.ok(!p.part('frame').classList.contains('is-visible'));
+});
+
+test('a late startup count cannot revive an ended operation or override a disabled HUD', async () => {
+  let resolve;
+  const p = page(content, () => new Promise(done => { resolve = done; }));
+  p.init({});
+  p.sendHud({ phase: 'end', activeCount: 0, outcome: 'success' });
+  p.flushTimers();
+  const busy = { ok: true, data: { paused: false, activeCount: 1 } };
+  resolve(busy);
+  await tick();
+  assert.ok(!p.part('frame').classList.contains('is-visible'));
+  assert.equal(p.document.title, 'Fixture');
+  const hidden = page(content, () => busy);
+  hidden.init({ hudDisabled: true });
+  await tick();
+  assert.equal(hidden.hud(), undefined);
+  hidden.disabled(false);
+  assert.ok(hidden.part('frame').classList.contains('is-working'));
 });
 
 test('subframes stay inert; a missing root defers paused UI, not input tracking', async () => {

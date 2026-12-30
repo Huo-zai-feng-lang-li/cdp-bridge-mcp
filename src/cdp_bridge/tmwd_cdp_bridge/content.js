@@ -1,5 +1,8 @@
 ;(function () {
   if (window.self !== window.top) return;
+  // The background watchdog re-injects when a tab lost its context; never stack two live instances.
+  if (window.__cdpBridgeHudInstalled) return;
+  window.__cdpBridgeHudInstalled = true;
   installEditGuard();
 
   const HUD_ID = 'cdp-bridge-hud-root';
@@ -27,6 +30,7 @@
   let pausePending = false;
   let pauseError = '';
   let activeOps = 0;
+  let activityVersion = 0;
   let activity = '';
   let outcome = '';
   let holdUntil = 0;
@@ -154,56 +158,60 @@
       overflow: clip;
       border-radius: 0;
       color: rgb(var(--hud-edge));
-      outline: 1px solid rgb(var(--hud-edge) / 0.48);
+      outline: 1px solid rgb(var(--hud-edge) / 0.3);
       outline-offset: -1px;
-      --arm: clamp(28px, 4.5vmin, 40px);
-      --mark: currentColor calc(100% - 8px), transparent 0 calc(100% - 4px), currentColor 0;
+      --rim: rgb(var(--hud-edge) / 0.1), rgb(var(--hud-edge) / 0.04) 45%, transparent;
       background:
-        linear-gradient(to right, var(--mark)) left top / var(--arm) 3px,
-        linear-gradient(to left, var(--mark)) right top / var(--arm) 3px,
-        linear-gradient(to right, var(--mark)) left bottom / var(--arm) 3px,
-        linear-gradient(to left, var(--mark)) right bottom / var(--arm) 3px,
-        linear-gradient(to bottom, var(--mark)) left top / 3px var(--arm),
-        linear-gradient(to top, var(--mark)) left bottom / 3px var(--arm),
-        linear-gradient(to bottom, var(--mark)) right top / 3px var(--arm),
-        linear-gradient(to top, var(--mark)) right bottom / 3px var(--arm);
+        linear-gradient(to bottom, var(--rim)) top / 100% 10px,
+        linear-gradient(to top, var(--rim)) bottom / 100% 10px,
+        linear-gradient(to right, var(--rim)) left / 10px 100%,
+        linear-gradient(to left, var(--rim)) right / 10px 100%;
       background-repeat: no-repeat;
       opacity: 0;
       visibility: hidden;
-      transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.24s linear;
+      transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.24s linear,
+        outline-color 0.25s ease;
     }
-    /* Each axis moves a pair of 3px edge markers, never the frame itself. */
     @media (prefers-reduced-motion: no-preference) {
-      .hud-frame.is-visible:not(.is-paused)[data-outcome=""]::before,
-      .hud-frame.is-visible:not(.is-paused)[data-outcome=""]::after {
+      .hud-frame.is-working {
+        outline: none;
+        --rim: rgb(var(--hud-edge) / 0.4), rgb(var(--hud-edge) / 0.16) 35%, transparent;
+      }
+      /* Rotate the same shallow strip so local +X always points into the page. */
+      .hud-wave {
+        position: absolute;
+        top: 0; left: 0;
+        width: 100%; height: clamp(22px, 5vmin, 48px);
+        transform-origin: 0 0;
+        --phase: -0.2s;
+      }
+      .hud-wave.right { left: 100%; width: 100vh; transform: rotate(90deg); --phase: -1.2s; }
+      .hud-wave.bottom { top: 100%; left: 100%; transform: rotate(180deg); --phase: -2.2s; }
+      .hud-wave.left { top: 100%; width: 100vh; transform: rotate(-90deg); --phase: -3.2s; }
+      .hud-frame.is-working .hud-wave::before, .hud-frame.is-working .hud-wave::after {
         content: "";
         position: absolute;
-        top: 0;
-        left: 0;
-        --trail: transparent, currentColor calc(100% - 20px), currentColor calc(100% - 14px),
-          transparent 0 calc(100% - 10px), currentColor 0;
+        inset: 0;
+        transform-origin: top;
+        --crest: transparent 24%, rgb(var(--hud-edge) / 0.14) 38%, rgb(55 220 194 / 0.5) 50%,
+          rgb(178 255 227 / 0.7) 57%, rgb(16 181 184 / 0.4) 68%, transparent 90%;
+        background:
+          radial-gradient(ellipse 70% 150% at 30% -60%, var(--crest)),
+          radial-gradient(ellipse 52% 105% at 76% -32%, var(--crest)),
+          radial-gradient(ellipse 46% 74% at 30% 0, rgb(var(--hud-edge) / 0.45), transparent);
+        mask-image: linear-gradient(to right, transparent, black 14%, black 86%, transparent);
+        animation: cdpSwell 3.2s cubic-bezier(0.45, 0.05, 0.35, 0.95) var(--phase) infinite;
       }
-      .hud-frame.is-working::before {
-        width: clamp(96px, 16vw, 216px);
-        height: 100%;
-        --scan: linear-gradient(to right, var(--trail));
-        background: var(--scan) top / 100% 3px no-repeat, var(--scan) bottom / 100% 3px no-repeat;
-        animation: cdpScanX 3.8s linear -0.8s infinite;
+      .hud-frame.is-working .hud-wave::after {
+        scale: -1 1;
+        animation-delay: calc(var(--phase) - 1.6s);
       }
-      .hud-frame.is-working::after {
-        width: 100%;
-        height: clamp(96px, 16vh, 216px);
-        --scan: linear-gradient(to bottom, var(--trail));
-        background: var(--scan) left / 3px 100% no-repeat, var(--scan) right / 3px 100% no-repeat;
-        animation: cdpScanY 3.2s linear -1.8s infinite;
-      }
-      @keyframes cdpScanX {
-        from { transform: translateX(-100%); }
-        to { transform: translateX(100vw); }
-      }
-      @keyframes cdpScanY {
-        from { transform: translateY(-100%); }
-        to { transform: translateY(100vh); }
+      @keyframes cdpSwell {
+        from { opacity: 0; transform: translateX(-2%) scaleY(0.35); }
+        18% { opacity: 1; }
+        38% { opacity: 0.65; transform: translateX(1.5%) scaleY(1.15); }
+        58% { opacity: 0.35; transform: translateX(-1%) scaleY(0.85); }
+        to { opacity: 0; transform: translateX(2%) scaleY(1.1); }
       }
     }
     .hud-frame.is-visible { opacity: 1; visibility: visible; }
@@ -221,35 +229,45 @@
       box-sizing: border-box;
       width: 420px;
       max-width: calc(100vw - 16px);
-      padding: 4px 16px 4px 12px;
+      padding: 5px 16px 5px 12px;
       border-radius: 999px;
-      border: 1px solid rgb(255 255 255 / 0.16);
-      background: radial-gradient(176px 88px at 28px 50%, rgb(var(--hud-tint) / 0.09), transparent),
-        rgb(15 23 42 / 0.94);
+      border: 1px solid rgb(var(--hud-tint) / 0.2);
+      background:
+        radial-gradient(180px 92px at 26px 50%, rgb(var(--hud-tint) / 0.12), transparent),
+        rgb(9 14 28 / 0.9);
       color: #f8fafc;
-      font: 500 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font: 500 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
       letter-spacing: 0.01em;
-      box-shadow: 0 12px 32px rgb(2 6 23 / 0.19), 0 2px 6px rgb(2 6 23 / 0.14),
-        inset 0 1px 0 rgb(255 255 255 / 0.08);
-      backdrop-filter: saturate(160%) blur(14px);
-      -webkit-backdrop-filter: saturate(160%) blur(14px);
+      box-shadow: 0 14px 36px rgb(2 6 23 / 0.26), 0 2px 8px rgb(2 6 23 / 0.18),
+        inset 0 1px 0 rgb(255 255 255 / 0.07);
+      backdrop-filter: saturate(150%) blur(18px);
+      -webkit-backdrop-filter: saturate(150%) blur(18px);
       pointer-events: none;
       user-select: none;
       opacity: 0;
       visibility: hidden;
       transform: translateX(-50%);
-      transition: opacity 0.18s ease-out, visibility 0s 0.18s, border-color 0.2s ease;
+      transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s 0.22s,
+        border-color 0.25s ease;
     }
     .hud-pill.is-bottom { top: auto; bottom: 14px; }
-    .hud-pill.is-visible { opacity: 1; visibility: visible; transition-delay: 0s; }
+    .hud-pill.is-visible {
+      opacity: 1;
+      visibility: visible;
+      transition-delay: 0s;
+      animation: cdpRise 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @keyframes cdpRise {
+      from { opacity: 0; transform: translateX(-50%) translateY(-8px); }
+    }
     @starting-style { .hud-pill.is-visible { opacity: 0; } }
     .hud-pill.is-paused, .hud-pill[data-outcome="unverified"] {
       --hud-tint: 252 211 77;
-      border-color: rgb(var(--hud-tint) / 0.4);
+      border-color: rgb(var(--hud-tint) / 0.32);
     }
     .hud-pill[data-outcome="error"] {
       --hud-tint: 253 164 175;
-      border-color: rgb(var(--hud-tint) / 0.4);
+      border-color: rgb(var(--hud-tint) / 0.32);
     }
     .hud-dot {
       position: relative;
@@ -260,13 +278,14 @@
       border-radius: 50%;
       flex: 0 0 auto;
       color: rgb(var(--hud-tint));
-      background: rgb(var(--hud-tint) / 0.12);
-      box-shadow: inset 0 0 0 1px rgb(var(--hud-tint) / 0.2);
+      background: rgb(var(--hud-tint) / 0.1);
+      box-shadow: inset 0 0 0 1px rgb(var(--hud-tint) / 0.18);
+      transition: background-color 0.25s ease, box-shadow 0.25s ease, color 0.25s ease;
     }
     .hud-dot::before {
       content: "";
       width: 3px;
-      height: 16px;
+      height: 14px;
       border-radius: 3px;
       background: currentColor;
     }
@@ -276,13 +295,17 @@
       inset: 0;
       margin: auto;
       width: 3px;
-      height: 11px;
+      height: 9px;
       border-radius: 3px;
       box-shadow: -6px 0 currentColor, 6px 0 currentColor;
     }
-    .hud-pill.is-working .hud-dot::before { animation: cdpBeat 1.1s ease-in-out infinite; }
-    .hud-pill.is-working .hud-dot::after { animation: cdpBeat 1.1s ease-in-out -0.55s infinite; }
-    @keyframes cdpBeat { 50% { transform: scaleY(0.64); } }
+    .hud-pill.is-working .hud-dot {
+      background: rgb(var(--hud-tint) / 0.16);
+      box-shadow: inset 0 0 0 1px rgb(var(--hud-tint) / 0.26), 0 0 16px rgb(var(--hud-tint) / 0.28);
+    }
+    .hud-pill.is-working .hud-dot::before { animation: cdpBeat 1.2s ease-in-out infinite; }
+    .hud-pill.is-working .hud-dot::after { animation: cdpBeat 1.2s ease-in-out -0.6s infinite; }
+    @keyframes cdpBeat { 50% { transform: scaleY(0.55); } }
     .hud-pill[data-outcome="success"] .hud-dot::before {
       width: 6px;
       height: 12px;
@@ -300,8 +323,8 @@
     }
     .hud-pill:is([data-outcome="error"], [data-outcome="unverified"]) .hud-dot::before {
       width: 3px;
-      height: 16px;
-      background: linear-gradient(currentColor 65%, transparent 65% 80%, currentColor 80%);
+      height: 14px;
+      background: linear-gradient(currentColor 62%, transparent 62% 76%, currentColor 76%);
     }
     .hud-label {
       flex: 1 1 0;
@@ -309,7 +332,7 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      line-height: 1.4;
+      line-height: 1.45;
     }
     .hud-btn {
       pointer-events: none;
@@ -326,8 +349,8 @@
       min-width: 72px;
       padding: 0;
       border-radius: 8px;
-      background: rgb(255 255 255 / 0.13) padding-box;
-      box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.12);
+      background: rgb(var(--hud-tint) / 0.14) padding-box;
+      box-shadow: inset 0 0 0 1px rgb(var(--hud-tint) / 0.24);
       color: #f8fafc;
       font: inherit;
       font-weight: 600;
@@ -338,17 +361,17 @@
     .hud-pill.is-visible .hud-btn { pointer-events: auto; }
     .hud-btn::before {
       content: "";
-      width: 8px;
-      height: 10px;
-      background: linear-gradient(to right, currentColor 2px, transparent 2px 6px, currentColor 6px);
+      width: 9px;
+      height: 11px;
+      background: linear-gradient(to right, currentColor 2px, transparent 2px 7px, currentColor 7px);
     }
     @media (max-width: 160px) {
       .hud-pill { padding: 4px; gap: 4px; }
       .hud-dot { display: none; }
     }
-    .hud-btn:hover { background-color: rgb(255 255 255 / 0.2); }
-    .hud-btn:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
-    .hud-btn[aria-disabled="true"] { cursor: wait; opacity: 0.8; }
+    .hud-btn:hover { background-color: rgb(var(--hud-tint) / 0.22); }
+    .hud-btn:focus-visible { outline: 2px solid rgb(var(--hud-tint) / 0.85); outline-offset: 2px; }
+    .hud-btn[aria-disabled="true"] { cursor: wait; opacity: 0.75; }
     .hud-btn:active { transform: scale(0.98); }
     .hud-pill.is-paused .hud-btn {
       background-color: #fcd34d;
@@ -368,9 +391,9 @@
       pointer-events: none;
       border-radius: 8px;
       color: rgb(16 185 129);
-      border: 1px solid rgb(16 185 129 / 0.72);
+      border: 1px solid rgb(16 185 129 / 0.6);
       background: rgb(16 185 129 / 0.05);
-      box-shadow: 0 0 0 2px rgb(16 185 129 / 0.12);
+      box-shadow: 0 0 0 1px rgb(16 185 129 / 0.1), 0 0 18px rgb(16 185 129 / 0.14);
       opacity: 0; visibility: hidden;
       transition: opacity 0.18s ease-out, visibility 0.18s linear;
       --lock: cdpLock;
@@ -384,7 +407,7 @@
     }
     .hud-spotlight::after { left: auto; right: -2px; scale: -1 1; }
     .hud-spotlight.is-visible::before, .hud-spotlight.is-visible::after {
-      animation: var(--lock) 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+      animation: var(--lock) 0.3s cubic-bezier(0.22, 1, 0.36, 1);
     }
     /* Alternate names to relock on a new box without forcing layout. */
     .hud-spotlight.is-alt { --lock: cdpRelock; }
@@ -414,6 +437,11 @@
     frameEl = document.createElement('div');
     frameEl.className = 'hud-frame';
     frameEl.setAttribute('aria-hidden', 'true');
+    for (const side of ['top', 'right', 'bottom', 'left']) {
+      const wave = document.createElement('span');
+      wave.className = 'hud-wave ' + side;
+      frameEl.appendChild(wave);
+    }
 
     spotlightEl = document.createElement('div');
     spotlightEl.className = 'hud-spotlight';
@@ -565,7 +593,15 @@
     renderHud();
   }
 
+  function restorePending(count, observedVersion) {
+    // A live start/end received during the initial query is newer than its snapshot.
+    if (observedVersion !== activityVersion || !Number.isSafeInteger(count) || count < 1) return;
+    activeOps = count;
+    resetActivity();
+  }
+
   async function syncPause(next) {
+    const observedVersion = activityVersion;
     const version = ++pauseVersion;
     const writing = typeof next === 'boolean';
     if (writing) {
@@ -581,6 +617,7 @@
       if (!response?.ok || typeof paused !== 'boolean' || (writing && paused !== next)) {
         throw new Error('Unconfirmed pause state');
       }
+      if (!writing) restorePending(response.data.activeCount, observedVersion);
       applyPause(paused);
     } catch (_) {
       if (version !== pauseVersion) return;
@@ -623,6 +660,7 @@
   }
 
   function handleActivity(msg) {
+    activityVersion++;
     const starting = msg.phase === 'start';
     const continuing = activeOps > 0 || displayTimer !== null;
     // A new document can receive an end without its start. Prefer the tab's authoritative count.

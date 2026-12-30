@@ -99,3 +99,31 @@
 - 修复（最小改动，仅 1 个新增文件）：写入 `.venv\Lib\site-packages\cdp_bridge_workspace_src.pth`（内容一行：工作区 `src` 绝对路径），使 `python -m cdp_bridge` 在任意 cwd 可导入且始终跟随工作区源码（等效 editable install）。未改 DSH 配置、未改 src 代码。曾尝试 `uv pip install -e .` 被 `D:\uv\cache` ACL 拒绝访问而弃用（缓存临时目录也已清理）。
 - 验证：profile cwd 下 `import cdp_bridge` 成功（模块落在 src/）；按 DSH 原命令 `python -m cdp_bridge` 进程存活（驱动惰性初始化，首次工具调用才起 18765 监听，属设计行为）；DSH 重启后 cdp-bridge MCP 恢复连通，`browser_get_tabs` 返回 success 与 5 个真实标签页，端到端闭环。测试用临时进程/文件（tmp_smoke.ps1、.uv-cache-tmp）已删。
 - 注意：现存多个 `python -m cdp_bridge` 进程（1 主桥 + 3 远程代理）符合 README“多客户端共用主桥”设计；若需收敛可全部重启 DSH 会话。
+
+## 追加：垃圾清理与推送（2026-12-30 17:50）
+- 已删除工作区垃圾：`tmp01t7th8m`、`tmp_6hyfnha`（空目录）、`.cdp-deps-preview`、备份 venv `.venv.cdp-backup-20261230` 主体（约 99MB）；全部未提交改动已推送 GitHub（`71a52f0`，main）。
+- 备份 venv 残留 9 个原生文件（.pyd/.dll/python.exe）被未知句柄持有（全机模块扫描与 ACL 诊断均排除，疑杀软瞬时占用），目录已改名 `.venv-backup-trash` 并被 `.gitignore`（`/.venv*/`）挡住，不会进仓库；曾建一次性登录计划任务 `DeleteCdpBridgeTrash` 自动清理，用户随后要求取消，任务与配套 bat 脚本均已删除；该残留目录保留，下次真正重启电脑后手动执行 `Remove-Item -Recurse -Force D:\Desktop\Super-File\浏览器扩展\cdp-bridge-mcp-main\.venv-backup-trash` 即可清掉。
+- 已清 12 个历史测试 http.server（8765×8、4173×3、8766×1）；DSH 内部随机端口的 6 个 http.server 未动。4 个 cdp_bridge 进程（2 旧 2 新）按多客户端共用主桥设计保留。
+
+## 追加：AI 操作边框波纹（2026-12-30 17:53）
+- 浏览器顶部调试条由浏览器提供，取消会断开本次调试。只改 `src/cdp_bridge/tmwd_cdp_bridge/content.js` 的页内边框：固定柔光、工作中两道错峰内收波纹，暂停、结果和减少动态时静止。保留原有输入、截图、接管和调试路径。
+- `tests/content.test.js` 已替换旧扫描线断言；Node 166/166，Python 100/101，截图测试临时目录 `tmpwhmvc9nv` 清理报 WinError 5，未改权限。已用空批次确认扩展可直连；用户自行验收，未重载、未打开网页。加载此工作区扩展后重载并刷新目标页查看。
+
+## 追加：四边光浪 + 首条操作漏提示修复（2026-12-30 18:10）
+- 豆包本地测试页复现：新建后立即执行脚本，页面 interactive 阶段前 1.8s 没有提示，第二条正常。原 `manifest.json` 在 document_idle 才注册接收器。改为 document_start；`background.js` 在原 hud_pause_get 对本标签脚本回传 activeCount；`content.js` 只在没有更新消息时恢复在途状态，不重放操作。仅新建标签本身仍不等同于页内操作。
+- `src/cdp_bridge/tmwd_cdp_bridge/content.js` 将双方框改为四边窄条、双层错相青绿渐变光浪；暂停、结果、减少动态时不循环。更新 `tests/background.test.js` 和 `tests/content.test.js`；Node 169/169，git diff --check 通过。保留用户暂存区。
+- 用户明确允许一次重载，已直连豆包重载并在自建本地页实测：首个操作即有标记和 8 层波浪，实测 351ms 胶囊不透明；九点穿透、原生点击、退场、减少动态 0 动画与还原正常，1440×900 和 390×844 页内样例无横向溢出。所有自建标签已关，未刷新原网页；已打开页面按需手动刷新。
+
+## 追加：HUD 全量美化 + 边框蒙层向内跳动（2026-12-30 18:31）
+- 在 18:10 四边光浪基础上继续改 `src/cdp_bridge/tmwd_cdp_bridge/content.js` 的 CSS_TEXT：边框静止态改 1px 发丝线+10px 羽化 rim；工作态蒙层带回强（rim 0.4、条带 clamp(22px,5vmin,48px)、crest 青绿多档 0.5/0.7/0.4）；keyframes cdpSwell 改为向内跳动波动：38% 内推 scaleY(1.15) → 58% 回弹 0.85 → 收边 1.1 淡出，3.2s，四边 --phase 错峰 1.2s，::after 反相 1.6s。
+- 同批美化的其余区块（用户 18:0x 要求"徽标展示按钮全部重构"）：胶囊玻璃底加深+状态色 hairline 边框+cdpRise 8px 升起入场；等化器图标工作时加光晕、1.2s 节拍；按钮改状态色半透明底+内描边、暂停态高对比实心琥珀、焦点环换状态色；元素锁定框降饱和加柔光、锁定动画 0.3s。所有测试契约保留：keyframe 名、选择器、420px 定宽、pointer-events、4 个 --phase、状态色值、reduced-motion 回退。
+- 验证：Node 169/169（涟漪增强后、跳动版各跑一次）；Python 100/101，1 个 error 为环境性——DSH 沙箱内 Python 对 workspace 临时目录写文件被拒（LBAC Low Mandatory Level deny 继承，诊断脚本判定 NOT_THIS_CLASS，非 ACL 缺失），与 CSS 改动无关；4 个遗留空 tmp* 目录已在提权确认后清除，`.agents/acl-recovery` 留诊断报告。
+- 扩展已重载 3 次；重载窗口后新开 tab 正常挂载（is-working 实测）。已知既有竞态（未改）：扩展重载后约 1-2s 内开的 tab 不会被注入 content script，该 tab 无 HUD 直到刷新（904/909/911 复现）；重载前打开的页签（如用户的 EAP-NOOB）跑的还是旧 CSS，刷新页面后生效。
+- 实拍帧 `.tmp-hud-review/u1.png`、`u2.png`（跳动蒙层两相位，可删）。用户已表态"我自己测试"，未再代测。
+
+## 追加：边框蒙层向内跳动 + 重载看门狗 + 版本 0.1.32（2026-12-30 18:45）
+- 按用户要求工作态边框改为向内跳动波动的蒙层：cdpSwell 关键帧 38% 内推 scaleY(1.15) → 58% 回弹 0.85 → 收尾 1.1 淡出，3.2s 周期，四边 --phase 错峰 1.2s、::after 反相 1.6s；蒙层带 clamp(22px,5vmin,48px)，工作 rim 0.4，crest 青绿多档（0.5/0.7/0.4）。同批保留此前的胶囊/图标/按钮/锁定框美化。
+- 修复既有竞态：扩展重载后约 2s 内打开的页签不被注入内容脚本，该页签无 HUD 直至手动刷新（904/909/911 复现）。background.js 的 notifyTabHud 无接收端时调 `ensureHudContentScript`：chrome.scripting.executeScript 注入 config.js+content.js 后重发一次（800ms 冷却 + extensionTabIds 保护）；content.js 顶部加 `__cdpBridgeHudInstalled` 再入保护防双实例。
+- 实测：重载后 2.3s 竞态窗口内开页签，首个操作即自动修复 HUD 并显示新蒙层（.tmp-hud-review/final.png；MAIN world 读不到隔离世界的 guard 标记属正常）。
+- 新增 Node 测试 `hud send without a receiver re-injects...`（harness executeResult 需对 files 注入调用放行）；Node 170/170。manifest 版本 0.1.31 → 0.1.32。
+- Python 离线 100/101（1 error 为环境性：DSH 沙箱 workspace 内临时目录写文件被 LBAC Low-Mandatory-Level deny 拦截，与本改动无关；诊断报告在 .agents/acl-recovery/）。
