@@ -303,12 +303,13 @@ async def browser_act(page_revision: str, ref: str, action: str, tab_id: str = "
 
 @mcp.tool()
 @_tool_contract
-async def browser_new_tab(url: str = "") -> str:
-    """Create and open a new browser tab.
+async def browser_new_tab(url: str = "", active: bool = False) -> str:
+    """Create a new browser tab without stealing focus by default.
 
     Args:
         url: http(s) URL to open. Defaults to a built-in blank tab that supports script execution.
             Non-http(s) schemes (data:, javascript:, etc.) are rejected so tabs stay addressable.
+        active: Activate (focus) the new tab. Defaults to False so the user's current tab keeps focus.
     """
     url = (url or "").strip()
     invalid = _unsupported_url_error(url, allow_empty=True)
@@ -316,7 +317,7 @@ async def browser_new_tab(url: str = "") -> str:
         return invalid
     def _run(d, sessions, token):
         session_id, _ = _select_tab(d, sessions, token)
-        result = _extension_command(d, {"cmd": "tabs", "method": "create", "url": url}, session_id, 10, token)
+        result = _extension_command(d, {"cmd": "tabs", "method": "create", "url": url, "active": active}, session_id, 10, token)
         return json.dumps({"status": "success", "result": result}, ensure_ascii=False)
     return await _run_tool(_run)
 

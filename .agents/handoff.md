@@ -1,3 +1,22 @@
+# browser_new_tab 默认后台开标签 (2026-12-30 23:25)
+
+- 现象：Agent 用 `browser_new_tab` 开标签会抢用户前台焦点。取证：扩展端 `background.js` 的 `tabs.create` 早已支持 `active: msg.active !== false`，但服务器端 `server.py` 的 `browser_new_tab` 未透传 `active`，Chrome 按默认激活新标签。
+- 修复（`src/cdp_bridge/server.py` `browser_new_tab`）：新增 `active: bool = False` 参数并透传给扩展；默认不抢焦点，需要围观时传 `active: true`。签名向后兼容（两参数均有默认值），`tests/test_server.py` 全部用例无需改动。
+- 验证：`tests.test_server` 46 用例，45 过、1 error（`test_screenshot_save_path_writes_real_png...`，Windows 临时目录 rmtree `WinError 145`，已用 stash 对照确认旧代码同样报错，与本改动无关，为已知环境问题）。重启 MCP 服务器后真机实测：不传 `active` 开 `example.com`，新标签自检 `hasFocus: false`、`visibility: "hidden"`，用户前台焦点未被动；测试标签已关闭。
+- 版本：`0.1.35` → `0.1.36`（pyproject.toml）。
+- 遗留：① DSH 侧工具 schema 在服务器重启后需重连才刷新（本轮已自然刷新）；② `browser_get_tabs` 响应未透出每标签的 `active` 字段，验证焦点需从页面内 `document.hasFocus()` 自检，后续可考虑补字段。
+
+---
+# 全功能 CDP 实测 (2026-12-30 21:03)
+
+- 范围：宿主 `mcp__cdp-bridge__*` 直连真机豆包浏览器，17 个工具全部实际调用；临时测试页覆盖表单/select/遮挡/悬停/滚动/延迟/CSP/200-404 fetch/console error/非阻塞对话框。完整报告与逐项证据：`.agents/CDP-全功能实测-20261230.md`，截图 `.agents/CDP-全功能验收-20261230.png`。
+- 结果：宿主直测 52 项 → 49 通过、0 确定性失败、2 项受“页面从未显示/窗口不可见”边界未闭环、1 项测试 URL 设计无效（正确重测已通过）。离线 Node 175/175；Python 101/102（唯一 error 为沙箱写截图临时目录被拒）。仓库 E2E 套件第二次运行通过至 foreground（14/16 用例），`background` 在 `browser_wait` 期待 success 时超时（当时 `document.hidden:true`，疑卡在等新标签可见），`new_document` 未执行。
+- 关键观察：① 后台单次点击成功（~5.14s、trusted）但 `SPOTLIGHT_MS=780ms` 短于 ~5.1s 鼠标移动，按下时高亮已消失，这是首轮 E2E `basics` 在隐藏页失败的直因。② 从未显示过的隐藏 CSP 页 click 返回 `unverified`；两次 unverified 点击后再点一次 success 时页面计数 0→9（trusted=9），与 README“勿自动补点、迟到/重复投递”警告一致，建议隔离页单独定性。③ `focus_tab` 返回 success、active=true、hasFocus=true，但 `visibilityState` 多次仍 hidden，`Page.bringToFront` 有时才恢复；窗口可见性在测试中不稳定。④ 一次后台 hover 1.51s 报 `Browser connection lost; command was not retried`，重试成功（5.21s）。
+- 版本/并行说明：测试期间另有会话提交 `0.1.34`（20:52 HUD 蓝加深）与 `0.1.35`（21:00 标题标记自愈）并重载扩展，本轮跨版本；结束时 HEAD=0.1.35，README 版本串仍为 0.1.31。若作发布验收，需在并行工作停止后按最终版本重跑（尤其保证浏览器窗口可见）。
+- 清理：本轮自建标签 `1764904001`/`1764904002`/`1764904011` 已关；MCP 默认标签已切回原 `1764903559`；临时 HTTP 服务已停（46123 释放）、系统临时目录已删。子代理测试遗留空目录 `tmpq8psww9p` 因沙箱 `Access is denied` 未能删；本轮未改动任何 `src/`/`tests/`/配置。
+
+---
+
 # 标题标记堆叠 bug 修复 (2026-12-30 21:05)
 
 ## 根因与修复
