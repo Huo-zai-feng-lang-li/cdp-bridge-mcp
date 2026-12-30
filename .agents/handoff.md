@@ -126,4 +126,4 @@
 - 修复既有竞态：扩展重载后约 2s 内打开的页签不被注入内容脚本，该页签无 HUD 直至手动刷新（904/909/911 复现）。background.js 的 notifyTabHud 无接收端时调 `ensureHudContentScript`：chrome.scripting.executeScript 注入 config.js+content.js 后重发一次（800ms 冷却 + extensionTabIds 保护）；content.js 顶部加 `__cdpBridgeHudInstalled` 再入保护防双实例。
 - 实测：重载后 2.3s 竞态窗口内开页签，首个操作即自动修复 HUD 并显示新蒙层（.tmp-hud-review/final.png；MAIN world 读不到隔离世界的 guard 标记属正常）。
 - 新增 Node 测试 `hud send without a receiver re-injects...`（harness executeResult 需对 files 注入调用放行）；Node 170/170。manifest 版本 0.1.31 → 0.1.32。
-- Python 离线 100/101（1 error 为环境性：DSH 沙箱 workspace 内临时目录写文件被 LBAC Low-Mandatory-Level deny 拦截，与本改动无关；诊断报告在 .agents/acl-recovery/）。
+- Python 离线 100/101（1 error 为环境性：DSH 沙箱 workspace 内临时目录写文件被 LBAC Low-Mandatory-Level deny 拦截，与本改动无关；诊断报告在 .agents/acl-recovery/）。已推送 GitHub：`71a52f0..1e0d1ba`（main）。用户实拍确认跳动蒙层渲染正常。
