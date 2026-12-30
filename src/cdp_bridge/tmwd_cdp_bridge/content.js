@@ -111,7 +111,19 @@
       if (!prefix && (!next || !document.documentElement)) return;
       clearTimeout(retry);
       retry = null;
-      const title = pageTitle();
+      let title = pageTitle();
+      // Self-heal: under our own layer, a run of two or more stacked marker layers can only be
+      // stale layers of our own (a site title contributes at most one marker-like prefix).
+      // Strip the whole run so accumulation can never re-layer on the next write.
+      {
+        const MARKER = /^\[(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] )?AI (?:操作中|暂停)\](?: |$)/;
+        let rest = title, run = 0;
+        for (let m = MARKER.exec(rest); m; m = MARKER.exec(rest)) {
+          rest = rest.slice(m[0].length);
+          run++;
+        }
+        if (run >= 2) title = rest;
+      }
       const display = next && title ? `${next} ${title}` : next || title;
       if (next === prefix && document.title === display && watchedHead === document.head) return;
       observer?.disconnect();

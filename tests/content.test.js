@@ -380,6 +380,22 @@ test('ending the last operation stops rotation immediately, including failed and
   }
 });
 
+test('a stacked run of marker layers is healed on the next write; a single site marker prefix survives', () => {
+  const p = page();
+  p.init({});
+  p.document.title = '[⠇ AI 操作中] [AI 操作中] [⠙ AI 操作中] [AI 暂停] Fixture';
+  p.sendHud({ phase: 'start', activeCount: 1 });
+  assert.equal(p.document.title, '[AI 操作中] Fixture');
+  p.advance(150);
+  assert.equal(p.document.title, '[⠋ AI 操作中] Fixture');
+  assert.equal(p.context.__cdpBridgePageTitle(), 'Fixture');
+  const q = page();
+  q.init({});
+  q.document.title = '[AI 暂停] Site';
+  q.sendHud({ phase: 'start', activeCount: 1 });
+  assert.equal(q.document.title, '[AI 操作中] [AI 暂停] Site');
+});
+
 test('reduced motion is honored on first paint and when changed during an operation', () => {
   const p = page(content, undefined, { reduceMotion: true });
   p.init({});
