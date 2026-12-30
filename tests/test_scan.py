@@ -79,9 +79,22 @@ class ScanReliabilityTests(unittest.TestCase):
         self.assertLessEqual(len(output), 1000)
         self.assertIn("[TRUNCATED", output)
 
+    def test_password_value_attribute_is_stripped_by_html_cleaner(self):
+        html = (
+            '<input type="password" id="p1" value="hardcoded-secret">'
+            '<input type="PASSWORD" id="p2" value="another-secret">'
+            '<input type="text" id="t1" value="keep-me">'
+            '<textarea id="ta">keep-text</textarea>'
+        )
+        out = str(simphtml.optimize_html_for_tokens(html))
+        self.assertNotIn("hardcoded-secret", out)
+        self.assertNotIn("another-secret", out)
+        self.assertIn('value="keep-me"', out)
+        self.assertIn("keep-text", out)
+
     def test_execute_js_rich_closed_response_is_failure(self):
         result = simphtml.execute_js_rich("location.reload()", ExecuteStub({"result": "reloaded", "closed": 1}), no_monitor=True)
-        self.assertEqual("failed", result["status"])
+        self.assertEqual("error", result["status"])
         self.assertTrue(result["reloaded"])
         self.assertIsNone(result["js_return"])
 
@@ -124,14 +137,14 @@ class ScanReliabilityTests(unittest.TestCase):
 
     def test_execute_js_rich_invalid_response_is_failure(self):
         result = simphtml.execute_js_rich("return 1", ExecuteStub(None), no_monitor=True)
-        self.assertEqual("failed", result["status"])
+        self.assertEqual("error", result["status"])
         self.assertIn("invalid response", result["error"])
 
     def test_execute_js_rich_requires_data_and_nonempty_error_fallback(self):
         for response in ({"result": "not complete"}, Exception("")):
             with self.subTest(response=response):
                 result = simphtml.execute_js_rich("return 1", ExecuteStub(response), no_monitor=True)
-                self.assertEqual("failed", result["status"])
+                self.assertEqual("error", result["status"])
                 self.assertTrue(result["error"])
 
     def test_execute_js_rich_monitor_key_is_scoped_and_stopped(self):
@@ -161,10 +174,16 @@ class ScanReliabilityTests(unittest.TestCase):
         driver = CancelAfterBaseline({"data": "<p>before</p>"}, {"data": []})
         with mock.patch.object(simphtml.time, "sleep", return_value=None):
             result = simphtml.execute_js_rich("return 1", driver, session_id="tab-1", cancel_event=cancel_event)
-        self.assertEqual("failed", result["status"])
+        self.assertEqual("error", result["status"])
         self.assertEqual(2, len(driver.calls))
         self.assertNotIn("return 1", "".join(call[0] for call in driver.calls))
 
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_js_scan_helpers_populate_nodeinfo_and_have_no_debug_console_logs(self):
+        self.assertIn('nodeInfo.set(clone, info);', simphtml.js_optHTML)
+        self.assertNotIn('console.log(', simphtml.js_optHTML)
+        self.assertNotIn('console.log(', simphtml.js_findMainList)
+        self.assertIn("sourceNode.tagName === 'INPUT' && sourceNode.type === 'password'", simphtml.js_optHTML)

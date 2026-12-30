@@ -1,4 +1,5 @@
-import asyncio, json, os, time, base64, math
+import asyncio, functools, json, os, time, base64, math, re, weakref
+from urllib.parse import urljoin, urlsplit
 from threading import Event, Lock
 from uuid import uuid4
 from pathlib import Path
@@ -7,6 +8,7 @@ from contextvars import ContextVar
 from zlib import crc32
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, ImageContent, TextContent
 
 from . import simphtml
 
@@ -41,6 +43,123 @@ def _error_json(exc: Exception, **details) -> str:
     return json.dumps({"status": status, "msg": message, "error": message, **details}, ensure_ascii=False)
 
 
+def _canonical_json_str(s):
+    try:
+        data = json.loads(s)
+    except (ValueError, TypeError):
+        return s, False
+    if not isinstance(data, dict) or 'status' not in data:
+        return s, False
+    changed = False
+    if data.get('status') == 'failed':
+        data['status'] = 'error'
+        data.setdefault('code', 'js_error')
+        changed = True
+    elif data.get('status') == 'stale':
+        data['status'] = 'error'
+        data.setdefault('code', 'stale')
+        changed = True
+    out = json.dumps(data, ensure_ascii=False, default=str) if changed else s
+    return out, data.get('status') != 'success'
+
+
+def _tool_contract(fn):
+    """Normalize tool JSON status values, bind per-session key, and set MCP isError=true on non-success."""
+    @functools.wraps(fn)
+    async def wrapped(*args, **kwargs):
+        try:
+            req_sess = mcp.get_context().session
+        except Exception:
+            req_sess = None
+        tok = _REQUEST_SESSION_KEY.set(req_sess)
+        try:
+            res = await fn(*args, **kwargs)
+        finally:
+            _REQUEST_SESSION_KEY.reset(tok)
+        if isinstance(res, CallToolResult):
+            return res
+        if isinstance(res, str):
+            out, is_err = _canonical_json_str(res)
+            if is_err:
+                return CallToolResult(
+                    content=[TextContent(type='text', text=out)],
+                    structuredContent={'result': out},
+                    isError=True,
+                )
+            return out
+        return res
+    return wrapped
+
+
+_REQUEST_SESSION_KEY: ContextVar[Any] = ContextVar("cdp_bridge_session_key", default=None)
+_SESSION_DEFAULTS = weakref.WeakKeyDictionary()
+_SESSION_DEFAULTS_LOCK = Lock()
+
+
+def _session_default_get(d, token):
+    sess = _REQUEST_SESSION_KEY.get()
+    if sess is not None:
+        with _SESSION_DEFAULTS_LOCK:
+            try:
+                if sess in _SESSION_DEFAULTS:
+                    return _SESSION_DEFAULTS[sess]
+            except TypeError:
+                pass
+    return d.get_context(token).default_session_id
+
+
+def _session_default_set(d, token, session_id):
+    sess = _REQUEST_SESSION_KEY.get()
+    if sess is not None:
+        with _SESSION_DEFAULTS_LOCK:
+            try:
+                _SESSION_DEFAULTS[sess] = session_id
+                return
+            except TypeError:
+                pass
+    d.get_context(token).default_session_id = session_id
+
+
+def _is_http_url(url):
+    try:
+        parts = urlsplit(url)
+        return parts.scheme.lower() in ("http", "https") and bool(parts.netloc)
+    except ValueError:
+        return False
+
+
+def _unsupported_url_error(url, allow_empty=False):
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return None if allow_empty else _error_json(ValueError("A non-empty http(s) URL is required"))
+    if _is_http_url(cleaned):
+        return None
+    scheme = cleaned.split(":", 1)[0].lower() if ":" in cleaned else "missing"
+    return _error_json(ValueError(
+        f"Unsupported URL scheme ({scheme!r}): bridge tabs only support http(s) URLs"
+        + (" or omitting url for a scriptable blank tab." if allow_empty else ".")
+    ))
+
+
+def _same_nav_url(current, expected):
+    if not isinstance(current, str) or not isinstance(expected, str):
+        return False
+    try:
+        a, b = urlsplit(current), urlsplit(expected)
+    except ValueError:
+        return False
+    same_base = (a.scheme.lower(), a.hostname, a.port, a.path or "/", a.query) == \
+                (b.scheme.lower(), b.hostname, b.port, b.path or "/", b.query)
+    return same_base and (not b.fragment or a.fragment == b.fragment)
+
+
+def _is_js_syntax_error(exc):
+    if any(isinstance(arg, dict) and arg.get("name") == "SyntaxError" for arg in getattr(exc, "args", ())):
+        return True
+    text = str(exc)
+    return bool(re.search(r"(?:['\"]name['\"]\s*:\s*['\"]SyntaxError['\"]|^\s*(?:Uncaught\s+)?SyntaxError\b)", text))
+
+
 async def _snapshot(token):
     """Keep the reconnect wait cancellable and separate from sending any actions."""
     def connect():
@@ -65,7 +184,7 @@ async def _run_tool(operation, **error_details) -> str:
 
 
 def _active_session(d, sessions, token):
-    default = str(d.get_context(token).default_session_id)
+    default = str(_session_default_get(d, token))
     return next((s for s in sessions if str(s["id"]) == default), sessions[0])
 
 
@@ -129,6 +248,7 @@ def _extension_command(d: TMWebDriver, cmd: dict[str, Any], tab_id: str, timeout
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_observe(tab_id: str = "", limit: int = 80) -> str:
     """List visible interactive controls on a tab with short-lived references.
 
@@ -150,6 +270,7 @@ async def browser_observe(tab_id: str = "", limit: int = 80) -> str:
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_act(page_revision: str, ref: str, action: str, tab_id: str = "", value: str = "", wait_ms: int = 300) -> str:
     """Click, fill, hover, press a key, or scroll on a control returned by browser_observe.
 
@@ -158,7 +279,7 @@ async def browser_act(page_revision: str, ref: str, action: str, tab_id: str = "
         ref: Control reference returned by browser_observe.
         action: One of "click", "fill", "hover", "press", or "scroll".
         tab_id: Optional tab ID. Uses active tab if empty.
-        value: Text for "fill", key name (e.g. "Enter", "Escape") for "press", or direction/pixels ("top", "bottom", "300") for "scroll".
+        value: Text for "fill" (native <select> accepts an option's value or visible label), key name (e.g. "Enter", "Escape") for "press", or direction/pixels ("top", "bottom", "300") for "scroll".
         wait_ms: Milliseconds to wait after action for DOM updates (default 300ms, up to 5000ms).
 
     References remain valid within 60 seconds on the same page, supporting fluent multi-step form pipelines.
@@ -176,12 +297,18 @@ async def browser_act(page_revision: str, ref: str, action: str, tab_id: str = "
 
 
 @mcp.tool()
-async def browser_new_tab(url: str = "about:blank") -> str:
+@_tool_contract
+async def browser_new_tab(url: str = "") -> str:
     """Create and open a new browser tab.
 
     Args:
-        url: The URL to open in the new tab (defaults to "about:blank").
+        url: http(s) URL to open. Defaults to a built-in blank tab that supports script execution.
+            Non-http(s) schemes (data:, javascript:, etc.) are rejected so tabs stay addressable.
     """
+    url = (url or "").strip()
+    invalid = _unsupported_url_error(url, allow_empty=True)
+    if invalid:
+        return invalid
     def _run(d, sessions, token):
         session_id, _ = _select_tab(d, sessions, token)
         result = _extension_command(d, {"cmd": "tabs", "method": "create", "url": url}, session_id, 10, token)
@@ -190,6 +317,7 @@ async def browser_new_tab(url: str = "about:blank") -> str:
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_close_tab(tab_id: str = "") -> str:
     """Close a browser tab.
 
@@ -204,11 +332,13 @@ async def browser_close_tab(tab_id: str = "") -> str:
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_get_tabs() -> str:
     """Get all open browser tabs with their IDs, URLs, and titles."""
     def _run(d, sessions, token):
         active = str(_active_session(d, sessions, token)["id"]) if sessions else None
         return json.dumps({
+            "status": "success",
             "tabs": _public_tabs(sessions),
             "active_tab": active,
             "hint": None if sessions else (
@@ -220,6 +350,7 @@ async def browser_get_tabs() -> str:
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_scan(tabs_only: bool = False, switch_tab_id: str = "", text_only: bool = False) -> str:
     """Get simplified HTML content of the active tab plus tab list. The HTML is optimized for LLM consumption (stripped of scripts, styles, invisible elements).
 
@@ -245,14 +376,18 @@ async def browser_scan(tabs_only: bool = False, switch_tab_id: str = "", text_on
 
 
 @mcp.tool()
-async def browser_execute_js(script: str, switch_tab_id: str = "", no_monitor: bool = False) -> str:
+@_tool_contract
+async def browser_execute_js(script: str, switch_tab_id: str = "", no_monitor: bool = False, max_chars: int = 100000) -> str:
     """Execute JavaScript in the browser and capture results plus DOM changes.
 
     Args:
         script: JavaScript code to execute (or JSON command for CDP operations).
         switch_tab_id: Execute on this tab without changing the active MCP tab.
         no_monitor: Skip DOM change monitoring (faster, less info).
+        max_chars: Maximum returned result characters (1000..500000, default 100000); larger values are truncated with truncated=true.
     """
+    if not isinstance(max_chars, int) or isinstance(max_chars, bool) or max_chars < 1000 or max_chars > 500000:
+        return _error_json(ValueError("max_chars must be an integer between 1000 and 500000"))
     cancel_event = Event()
 
     def _run(d, sessions, token):
@@ -271,8 +406,10 @@ async def browser_execute_js(script: str, switch_tab_id: str = "", no_monitor: b
                 command["tabId"] = inner
                 code = json.dumps(command, ensure_ascii=False)
         session_id, _ = _select_tab(d, sessions, token, target)
+        code = _wrap_literal_script(code)
         result = simphtml.execute_js_rich(code, d, no_monitor=no_monitor, token=token,
-                                        session_id=session_id, cancel_event=cancel_event)
+                                         session_id=session_id, cancel_event=cancel_event)
+        result = _cap_js_result(result, max_chars)
         return json.dumps(result, ensure_ascii=False, default=str)
     try:
         return await _run_tool(_run)
@@ -281,7 +418,43 @@ async def browser_execute_js(script: str, switch_tab_id: str = "", no_monitor: b
         raise
 
 
+def _cap_js_result(result, max_chars):
+    if not isinstance(result, dict):
+        return result
+    val = result.get('js_return')
+    if isinstance(val, str):
+        if len(val) > max_chars:
+            result['original_chars'] = len(val)
+            result['js_return'] = val[:max_chars]
+            result['truncated'] = True
+    elif val is not None:
+        serialized = json.dumps(val, ensure_ascii=False, default=str)
+        if len(serialized) > max_chars:
+            result['original_chars'] = len(serialized)
+            result['js_return'] = serialized[:max_chars]
+            result['truncated'] = True
+            result['js_return_serialized'] = True
+    return result
+
+
+def _wrap_literal_script(code):
+    # Pure JSON arrays and plain objects are JS values, not extension command envelopes.
+    stripped = code.lstrip()
+    if not stripped.startswith(("{", "[")):
+        return code
+    try:
+        parsed = json.loads(code)
+    except ValueError:
+        return code
+    if isinstance(parsed, list):
+        return f"({code})"
+    if isinstance(parsed, dict) and not parsed.get("cmd"):
+        return f"({code})"
+    return code
+
+
 @mcp.tool()
+@_tool_contract
 async def browser_switch_tab(tab_id: str) -> str:
     """Switch the active MCP browser tab without changing the visible Chrome tab.
 
@@ -290,7 +463,7 @@ async def browser_switch_tab(tab_id: str) -> str:
     """
     def _run(d, sessions, token):
         session_id, session = _select_tab(d, sessions, token, tab_id, required=True)
-        d.get_context(token).default_session_id = session_id
+        _session_default_set(d, token, session_id)
         return json.dumps({
             "status": "success", "active_tab": session_id, "url": session.get("url", ""),
         }, ensure_ascii=False, default=str)
@@ -298,6 +471,7 @@ async def browser_switch_tab(tab_id: str) -> str:
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_focus_tab(tab_id: str) -> str:
     """Bring a Chrome tab to the foreground: activate the tab AND focus its window.
 
@@ -319,7 +493,7 @@ async def browser_focus_tab(tab_id: str) -> str:
             result = _extension_command(d, {"cmd": "tabs", "method": "switch"}, session_id, 10, token)
         except TimeoutError as exc:
             return _error_json(exc, focused_tab=session_id)
-        d.get_context(token).default_session_id = session_id
+        _session_default_set(d, token, session_id)
         return json.dumps({
             "status": "success", "focused_tab": session_id, "extension_response": result,
         }, ensure_ascii=False, default=str)
@@ -342,6 +516,7 @@ def _batch_error(command, item):
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_batch(commands: list[dict[str, Any]], tab_id: str = "", timeout: float = 20) -> str:
     """Run multiple extension/CDP commands in one request.
 
@@ -360,7 +535,7 @@ async def browser_batch(commands: list[dict[str, Any]], tab_id: str = "", timeou
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Batch timed out before dispatch")
-        raw = _extension_command(d, {"cmd": "batch", "commands": commands}, session_id, remaining, token)
+        raw = _extension_command(d, {"cmd": "batch", "commands": commands, "budgetMs": int(timeout * 1000)}, session_id, remaining, token)
         rows = raw.get("results", raw.get("data")) if isinstance(raw, dict) else raw
         if not isinstance(rows, list) or len(rows) != len(commands):
             return _error_json(RuntimeError("Incomplete or invalid batch results"), results=rows if isinstance(rows, list) else [])
@@ -391,7 +566,27 @@ def _condition_script(script):
     return script
 
 
+async def _select_tab_when_ready(d, sessions, token, tab_id, deadline, timeout, interval):
+    """Refresh sessions until a requested tab registers, or raise its selection error."""
+    while True:
+        try:
+            return d, _select_tab(d, sessions, token, tab_id)[0]
+        except ValueError as exc:
+            remaining = deadline - time.monotonic()
+            if timeout == 0 or not tab_id or remaining <= 0:
+                raise exc from None
+            await asyncio.sleep(min(max(interval, 0.1), remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise exc from None
+            try:
+                d, sessions = await asyncio.wait_for(_snapshot(token), remaining)
+            except asyncio.TimeoutError:
+                raise exc from None
+
+
 @mcp.tool()
+@_tool_contract
 async def browser_wait(condition_js: str, timeout: float = 10, interval: float = 0.5, switch_tab_id: str = "") -> str:
     """Wait until JavaScript condition returns a truthy value.
 
@@ -404,28 +599,39 @@ async def browser_wait(condition_js: str, timeout: float = 10, interval: float =
     if not math.isfinite(timeout) or timeout < 0 or not math.isfinite(interval) or not condition_js.strip():
         return _error_json(ValueError("A condition, finite interval and non-negative finite timeout are required"))
     token = _get_token()
-    deadline = time.monotonic() + (timeout or 0.2)
+    # Tab discovery/registration and condition polling have separate budgets so tiny poll timeouts still probe.
+    setup_budget = max(timeout, 0.5) if timeout > 0 else 0.2
+    setup_deadline = time.monotonic() + setup_budget
     try:
-        d, sessions = await asyncio.wait_for(_snapshot(token), timeout or 0.2)
-        session_id, _ = _select_tab(d, sessions, token, switch_tab_id)
+        d, sessions = await asyncio.wait_for(_snapshot(token), timeout=setup_budget)
+        d, session_id = await _select_tab_when_ready(d, sessions, token, switch_tab_id, setup_deadline, timeout, interval)
     except asyncio.TimeoutError:
         return _error_json(TimeoutError("Timed out waiting for a browser tab"), attempts=0, value=None)
     except Exception as exc:
         return _error_json(exc)
+    deadline = time.monotonic() + (timeout or 0.2)
     script = _condition_script(condition_js)
     attempts = 0
     value = error = None
-    while (remaining := deadline - time.monotonic()) > 0:
+    while True:
+        remaining = deadline - time.monotonic()
+        if attempts > 0 and (timeout == 0 or remaining <= 0):
+            break
+        # Guarantee one probe once a tab is pinned, even when setup used up a tiny positive budget.
+        probe_timeout = max(min(remaining, 5), 0.001) if remaining > 0 else max(timeout or 0.2, 0.001)
         attempts += 1
         try:
-            probe = asyncio.to_thread(d.execute_js, script, timeout=min(remaining, 5), token=token, session_id=session_id)
-            value, error = _driver_data(await asyncio.wait_for(probe, remaining)), None
+            probe = asyncio.to_thread(d.execute_js, script, timeout=probe_timeout, token=token, session_id=session_id)
+            value, error = _driver_data(await asyncio.wait_for(probe, timeout=max(probe_timeout + 0.1, 0.2))), None
             # Unlike Python, JavaScript considers empty arrays and objects truthy.
-            if (isinstance(value, (dict, list)) or value) and time.monotonic() <= deadline:
+            if (isinstance(value, (dict, list)) or value) and (timeout == 0 or time.monotonic() <= deadline):
                 return json.dumps({"status": "success", "value": value, "attempts": attempts, "tab_id": session_id},
                                   ensure_ascii=False, default=str)
         except Exception as exc:
             value, error = None, str(exc) or type(exc).__name__
+            if _is_js_syntax_error(exc):
+                return json.dumps({"status": "error", "value": None, "error": error, "attempts": attempts, "tab_id": session_id},
+                                  ensure_ascii=False, default=str)
         remaining = deadline - time.monotonic()
         if timeout == 0 or remaining <= 0:
             break
@@ -434,14 +640,55 @@ async def browser_wait(condition_js: str, timeout: float = 10, interval: float =
                        "tab_id": session_id}, ensure_ascii=False, default=str)
 
 
+NAVIGATE_READY_SECONDS = 10.0
+
+
+def _probe_nav_ready(d, session_id, remaining, token):
+    budget = max(0.1, min(2.0, remaining))
+    res = _extension_command(d, {
+        "cmd": "cdp", "method": "Runtime.evaluate",
+        "params": {"expression": "({href: location.href, ready: document.readyState})", "returnByValue": True},
+    }, session_id, budget, token)
+    inner = res.get("result") if isinstance(res, dict) else None
+    info = inner.get("value") if isinstance(inner, dict) else None
+    return info if isinstance(info, dict) else {}
+
+
+def _wait_navigation_ready(d, session_id, base_url, url, token):
+    expected = urljoin(base_url or "", url)
+    deadline = time.monotonic() + NAVIGATE_READY_SECONDS
+    current_url, last_error = None, None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            info = _probe_nav_ready(d, session_id, remaining, token)
+            current_url = info.get("href")
+            last_error = None
+            if _same_nav_url(current_url, expected) and info.get("ready") in ("interactive", "complete"):
+                return None
+        except Exception as exc:
+            last_error = (str(exc) or type(exc).__name__)[:200]
+        time.sleep(min(0.15, max(0.01, deadline - time.monotonic())))
+    if last_error:
+        return _error_json(RuntimeError(f"Navigation failed to load target page: {last_error}"), tab_id=session_id)
+    return _error_json(TimeoutError("Navigation did not reach target URL before deadline"), tab_id=session_id, current_url=current_url)
+
+
 @mcp.tool()
+@_tool_contract
 async def browser_navigate(url: str, tab_id: str = "") -> str:
     """Navigate the active tab or a specified tab to a URL.
 
     Args:
-        url: The URL to navigate to.
+        url: http(s) URL to navigate to. Returns success only after the target URL commits and is ready.
         tab_id: Optional tab ID to navigate. Uses active tab if empty.
     """
+    url = (url or "").strip()
+    invalid = _unsupported_url_error(url, allow_empty=False)
+    if invalid:
+        return invalid
     def _run(d, sessions, token):
         session_id, session = _select_tab(d, sessions, token, tab_id)
         # A lost reply does not mean navigation failed. Choose the transport before sending.
@@ -453,8 +700,11 @@ async def browser_navigate(url: str, tab_id: str = "") -> str:
                 result = _extension_command(d, cmd, session_id, 10, token)
         except Exception as exc:
             return _error_json(exc, tab_id=session_id)
+        not_ready = _wait_navigation_ready(d, session_id, session.get("url"), url, token)
+        if not_ready:
+            return not_ready
         return json.dumps({
-            "status": "success", "msg": f"Navigating tab {session_id} to {url}",
+            "status": "success", "msg": f"Navigated tab {session_id} to {url}",
             "tab_id": session_id, "data": result,
         }, ensure_ascii=False)
     return await _run_tool(_run)
@@ -487,43 +737,80 @@ def _decode_screenshot(payload):
     raise ValueError("Unknown or truncated screenshot format")
 
 
+def _write_image_bytes(img_data, image_format, output_path):
+    from datetime import datetime
+    env_dir = os.environ.get("CDP_BRIDGE_SCREENSHOT_DIR")
+    default_dir = Path(env_dir).expanduser() if env_dir else (Path.cwd() / "cdp_bridge_screenshots")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    generated = True
+    if output_path:
+        output_candidate = Path(output_path).expanduser()
+        if not output_candidate.is_absolute():
+            default_dir.mkdir(parents=True, exist_ok=True)
+            output_candidate = default_dir / output_candidate
+        save_path = output_candidate.resolve()
+        generated = save_path.is_dir()
+        if not generated and not save_path.parent.exists():
+            return {"status": "error", "msg": f"Parent directory does not exist: {save_path.parent}"}
+    else:
+        default_dir.mkdir(parents=True, exist_ok=True)
+        save_path = default_dir.resolve()
+    if generated:
+        save_path /= f"cdp_screenshot_{timestamp}_{uuid4().hex[:12]}.{image_format}"
+    with open(save_path, "xb" if generated else "wb") as f:
+        f.write(img_data)
+    return {"status": "success", "saved_path": str(save_path), "size_bytes": len(img_data)}
+
+
 @mcp.tool()
-async def browser_screenshot(tab_id: str = "") -> str:
-    """Take a screenshot of the active tab (returns base64 PNG).
+@_tool_contract
+async def browser_screenshot(tab_id: str = "", include_base64: bool = False, save_path: str = "") -> CallToolResult:
+    """Take a PNG screenshot. Default returns an MCP image block plus small JSON metadata (no base64 text flood).
 
     Args:
         tab_id: Optional tab ID to screenshot. Uses active tab if empty.
+        include_base64: Also include base64 in text/structured metadata (for browser_save_image round-trip).
+        save_path: Optional output PNG file path or existing directory to save directly on the server.
     """
     def _run(d, sessions, token):
         session_id, _ = _select_tab(d, sessions, token, tab_id)
         cmd = {"cmd": "cdp", "method": "Page.captureScreenshot", "params": {"format": "png"}}
         data = _extension_command(d, cmd, session_id, token=token)
         payload = data.get("data") if isinstance(data, dict) else None
-        image_format, _ = _decode_screenshot(payload)
-        return json.dumps({"status": "success", "format": image_format, "base64": payload}, ensure_ascii=False)
-    return await _run_tool(_run)
+        image_format, img_data = _decode_screenshot(payload)
+        summary = {"status": "success", "format": image_format, "size_bytes": len(img_data), "tab_id": session_id}
+        if save_path:
+            written = _write_image_bytes(img_data, image_format, save_path)
+            if written.get("status") != "success":
+                return {"summary": written, "b64": None, "ok": False}
+            summary["saved_path"] = written["saved_path"]
+        if include_base64:
+            summary["base64"] = payload
+        return {"summary": summary, "b64": payload, "ok": True}
+    try:
+        raw = await _run_tool(_run)
+    except Exception as exc:
+        raw = {"status": "error", "msg": str(exc) or type(exc).__name__, "error": str(exc) or type(exc).__name__}
+    payload = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(payload, dict) or not payload.get('ok'):
+        err = payload if isinstance(payload, dict) else {"status": "error", "msg": str(raw)}
+        if err.get('status') == 'success':
+            err['status'] = 'error'
+        text = json.dumps(err, ensure_ascii=False, default=str)
+        return CallToolResult(content=[TextContent(type='text', text=text)], structuredContent=err, isError=True)
+    summary = payload['summary']
+    text = json.dumps(summary, ensure_ascii=False, default=str)
+    mime = 'image/png' if summary.get('format') == 'png' else 'image/jpeg'
+    blocks = [ImageContent(type='image', data=payload['b64'], mimeType=mime), TextContent(type='text', text=text)]
+    return CallToolResult(content=blocks, structuredContent=summary, isError=False)
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_save_image(screenshot_json_str_or_file: str, output_path: str = "") -> str:
-    """Save base64 screenshot data as PNG or legacy JPEG.
-
-    Args:
-        screenshot_json_str_or_file: JSON output from browser_screenshot tool, or path to a JSON file containing the screenshot data.
-        output_path: Output PNG file path or directory. Behavior:
-            - Existing directory: save with a unique timestamped filename
-            - File path with existing parent dir: save directly to that file
-            - File path with non-existing parent dir: return error
-            - Empty/not provided: auto-generate based on input path or timestamp
-
-    Returns:
-        JSON with status, saved_path, and size_bytes.
-    """
+    """Save base64 screenshot JSON (from browser_screenshot with include_base64=True) or a JSON file path as PNG/JPEG."""
     def _run():
         try:
-            from datetime import datetime
-
-            # Determine if input is a file path or JSON string
             content = screenshot_json_str_or_file
             if not content.lstrip().startswith(("{", "[")):
                 candidate = Path(content).expanduser()
@@ -531,48 +818,18 @@ async def browser_save_image(screenshot_json_str_or_file: str, output_path: str 
                     if candidate.is_file():
                         content = candidate.read_text(encoding="utf-8")
                 except OSError:
-                    # Non-path input (for example, a very large JSON string).
                     pass
-
-            # Parse the screenshot JSON result
             data = json.loads(content)
-
-            # Handle nested result structure: {"status": "success", "result": "{...}"}
-            result_str = data.get("result", "")
+            result_str = data.get("result", "") if isinstance(data, dict) else ""
             if isinstance(result_str, str) and result_str.startswith("{"):
                 data = json.loads(result_str)
-
+            if not isinstance(data, dict) or not data.get("base64"):
+                return json.dumps({
+                    "status": "error",
+                    "msg": "Missing base64 in screenshot JSON. Use browser_screenshot(include_base64=True) or browser_screenshot(save_path=...)."
+                }, ensure_ascii=False)
             image_format, img_data = _decode_screenshot(data.get("base64"))
-
-            # Determine output path
-            env_dir = os.environ.get("CDP_BRIDGE_SCREENSHOT_DIR")
-            default_dir = Path(env_dir).expanduser() if env_dir else (Path.cwd() / "cdp_bridge_screenshots")
-            default_dir.mkdir(parents=True, exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            generated = True
-            if output_path:
-                output_candidate = Path(output_path).expanduser()
-                if not output_candidate.is_absolute():
-                    output_candidate = default_dir / output_candidate
-                save_path = output_candidate.resolve()
-                generated = save_path.is_dir()
-                if not generated and not save_path.parent.exists():
-                    return json.dumps({
-                        "status": "error", "msg": f"Parent directory does not exist: {save_path.parent}"
-                    }, ensure_ascii=False)
-            else:
-                save_path = default_dir.resolve()
-            if generated:
-                save_path /= f"cdp_screenshot_{timestamp}_{uuid4().hex[:12]}.{image_format}"
-            with open(save_path, "xb" if generated else "wb") as f:
-                f.write(img_data)
-
-            return json.dumps({
-                "status": "success",
-                "saved_path": str(save_path),
-                "size_bytes": len(img_data)
-            }, ensure_ascii=False)
-
+            return json.dumps(_write_image_bytes(img_data, image_format, output_path), ensure_ascii=False)
         except json.JSONDecodeError as e:
             return json.dumps({"status": "error", "msg": f"Invalid JSON: {e}"}, ensure_ascii=False)
         except base64.binascii.Error as e:
@@ -584,32 +841,34 @@ async def browser_save_image(screenshot_json_str_or_file: str, output_path: str 
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_network_requests(filter: str = "", limit: int = 50, tab_id: str = "") -> str:
-    """Get network requests made by the page using W3C Resource Timing API.
+    """Get network requests with HTTP status codes (Resource Timing responseStatus), main document navigation, and URL filter.
 
     Args:
         filter: Substring filter to match request URLs (e.g. '/api/', '.json').
-        limit: Max number of requests to return (default 50).
+        limit: Max number of most recent requests to return (1..2000, default 50).
         tab_id: Optional tab ID. Uses active tab if empty.
     """
+    safe_limit = max(0, min(int(limit), 2000)) if isinstance(limit, (int, float)) and math.isfinite(limit) else 50
     def _run(d, sessions, token):
         session_id, _ = _select_tab(d, sessions, token, tab_id)
         js_code = f"""(() => {{
-            const entries = performance.getEntriesByType('resource');
+            try {{ if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(2000); }} catch (_) {{}}
             const filterStr = {json.dumps(filter.lower())};
-            const results = [];
-            for (let i = entries.length - 1; i >= 0 && results.length < {limit}; i--) {{
-                const e = entries[i];
-                if (filterStr && !e.name.toLowerCase().includes(filterStr)) continue;
-                results.push({{
-                    url: e.name,
-                    type: e.initiatorType,
-                    duration_ms: Math.round(e.duration),
-                    transfer_size: e.transferSize || 0,
-                    start_time: Math.round(e.startTime)
-                }});
+            const limit = {safe_limit};
+            if (limit <= 0) return [];
+            const match = u => !filterStr || String(u || '').toLowerCase().includes(filterStr);
+            const statusOf = e => (typeof e.responseStatus === 'number' && e.responseStatus > 0) ? e.responseStatus : null;
+            const all = [];
+            for (const n of (performance.getEntriesByType('navigation') || [])) {{
+                if (match(n.name)) all.push({{ url: n.name, type: 'navigation', status: statusOf(n), duration_ms: Math.round(n.duration), transfer_size: n.transferSize || 0, start_time: Math.round(n.startTime) }});
             }}
-            return results.reverse();
+            for (const e of (performance.getEntriesByType('resource') || [])) {{
+                if (match(e.name)) all.push({{ url: e.name, type: e.initiatorType || 'resource', status: statusOf(e), duration_ms: Math.round(e.duration), transfer_size: e.transferSize || 0, start_time: Math.round(e.startTime) }});
+            }}
+            all.sort((a, b) => a.start_time - b.start_time);
+            return all.slice(Math.max(0, all.length - limit));
         }})()"""
         data = _driver_data(d.execute_js(js_code, session_id=session_id, token=token))
         if not isinstance(data, list):
@@ -619,8 +878,9 @@ async def browser_network_requests(filter: str = "", limit: int = 50, tab_id: st
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_console_messages(tab_id: str = "") -> str:
-    """Get console messages and uncaught runtime errors from the active tab.
+    """Get recent uncaught errors, unhandled rejections and console.error calls from the tab (up to 50 cached, true total_errors).
 
     Args:
         tab_id: Optional tab ID. Uses active tab if empty.
@@ -633,7 +893,7 @@ async def browser_console_messages(tab_id: str = "") -> str:
                 title: document.title,
                 url: location.href,
                 cached_errors: logs.slice(-50),
-                total_errors: logs.length
+                total_errors: (window.__cdp_bridge_console_total || logs.length)
             };
         })()"""
         data = _driver_data(d.execute_js(js_code, session_id=session_id, token=token))
@@ -644,13 +904,14 @@ async def browser_console_messages(tab_id: str = "") -> str:
 
 
 @mcp.tool()
+@_tool_contract
 async def browser_reload_extension() -> str:
     """Reload the Chrome extension to apply updated background/semantic scripts immediately.
     """
     def _run(d, sessions, token):
         session_id, _ = _select_tab(d, sessions, token)
         res = _extension_command(d, {"cmd": "reload"}, session_id, timeout=5, token=token)
-        return json.dumps(res, ensure_ascii=False)
+        return json.dumps({"status": "success", "result": res}, ensure_ascii=False)
     return await _run_tool(_run)
 
 

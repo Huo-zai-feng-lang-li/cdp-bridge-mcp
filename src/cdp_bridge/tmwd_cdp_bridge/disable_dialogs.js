@@ -1,31 +1,51 @@
 // Keep dialogs nonblocking without granting consent or exposing page text.
 (function() {
   // browser_console_messages reads MAIN, not the isolated semantic script's cache.
+  try { if (performance && performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(2000); } catch (_) {}
   if (!window.__cdp_bridge_console_logs) {
     const logs = window.__cdp_bridge_console_logs = [];
+    window.__cdp_bridge_console_total = 0;
     const summary = value => typeof value === 'string' ? value.slice(0, 512).split(/[\r\n]/, 1)[0] : '';
+    // Safe formatter for console.error args: reads string or message only (never touches .stack getters).
+    const textOf = value => {
+      if (typeof value === 'string') return value;
+      try {
+        if (value && typeof value.message === 'string') return value.message;
+        if (value && typeof value === 'object') { const s = JSON.stringify(value); return s === undefined ? String(value) : s; }
+        return String(value);
+      } catch (_) { return ''; }
+    };
     function record(entry) {
       if (logs.length >= 50) logs.shift();
+      window.__cdp_bridge_console_total = (window.__cdp_bridge_console_total || 0) + 1;
       logs.push({ ...entry, timestamp: Date.now() });
     }
     window.addEventListener('error', event => {
       record({
         type: 'error',
-        message: summary(event.message) || 'Script error',
-        filename: summary(event.filename).split(/[?#]/, 1)[0],
+        message: summary(textOf(event.message)) || 'Script error',
+        filename: summary(event.filename || '').split(/[?#]/, 1)[0],
         lineno: Number.isInteger(event.lineno) ? event.lineno : 0
       });
     });
     window.addEventListener('unhandledrejection', event => {
+      // Preserve rejection privacy contract: never read .stack or serialize reason objects, guard throwing message getters.
       let reason = summary(event.reason);
-      // Rejections can be arbitrary objects, including ones with throwing getters.
       if (!reason && event.reason) {
-        try { reason = summary(event.reason.message); } catch {}
+        try { reason = summary(event.reason.message); } catch (_) {}
       }
       record({ type: 'unhandledrejection', reason: reason || 'Unhandled rejection' });
     });
+    if (typeof console !== 'undefined' && typeof console.error === 'function' && !console.error.__cdpBridgeWrapped) {
+      const origError = console.error.bind(console);
+      const wrappedError = function(...args) {
+        try { record({ type: 'console.error', message: summary(args.map(textOf).join(' ')) || 'console.error' }); } catch (_) {}
+        return origError(...args);
+      };
+      wrappedError.__cdpBridgeWrapped = true;
+      console.error = wrappedError;
+    }
   }
-
   function ensureStyle() {
     if (document.getElementById('tmwd-dialog-style')) return;
     const style = document.createElement('style');

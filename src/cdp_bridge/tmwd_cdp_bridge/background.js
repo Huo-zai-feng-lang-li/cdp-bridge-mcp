@@ -79,36 +79,17 @@ async function handleExtMessage(msg, sender) {
         await chrome.windows.update(tab.windowId, { focused: true });
         return { ok: true };
       } else if (msg.method === 'navigate') {
-        const tabId = Number(msg.tabId);
-        let oldUrl = '';
-        try {
-          const oldTab = await chrome.tabs.get(tabId);
-          oldUrl = oldTab.url || '';
-        } catch (_) {}
-        const tab = await chrome.tabs.update(tabId, { url: msg.url });
-        // 如果是单页应用同域名/路径下的 Hash 跳转，直接注入强制驱动 Vue Router / React Router 重新渲染
-        if (msg.url.includes('#') && oldUrl && oldUrl.split('#')[0] === msg.url.split('#')[0]) {
-          try {
-            const targetHash = '#' + msg.url.split('#').slice(1).join('#');
-            await chrome.scripting.executeScript({
-              target: { tabId },
-              func: (hash) => {
-                if (location.hash !== hash) {
-                  location.hash = hash;
-                }
-                window.dispatchEvent(new HashChangeEvent('hashchange'));
-                window.dispatchEvent(new PopStateEvent('popstate'));
-              },
-              args: [targetHash]
-            });
-          } catch (_) {}
-        }
-        return { ok: true, data: { id: tab.id, url: tab.url } };
+        // chrome.tabs.update 原生处理 hash 与原生 hashchange/popstate，不再注入合成事件避免双触发。
+        const tab = await chrome.tabs.update(Number(msg.tabId), { url: msg.url });
+        return { ok: true, data: { id: tab.id, url: tab.url || msg.url } };
       } else if (msg.method === 'create') {
-        const tab = await chrome.tabs.create({ url: msg.url || 'about:blank', active: msg.active !== false });
-        if ((!msg.url || msg.url === 'about:blank') && Number.isInteger(tab.id)) extensionTabIds.add(tab.id);
-        sendTabsUpdate();
-        return { ok: true, data: { id: tab.id, url: tab.url } };
+        await loadBridgeConfig();
+        const targetUrl = msg.url || `http://${bridgeConfig.bridgeHost || '127.0.0.1'}:${Number(bridgeConfig.bridgePort || 18765) + 1}/blank`;
+        const tab = await chrome.tabs.create({ url: targetUrl, active: msg.active !== false });
+        if (targetUrl === 'about:blank' && Number.isInteger(tab.id)) extensionTabIds.add(tab.id);
+        // 同一 WebSocket 上先发 tabs_update（含 pendingUrl），再回 result，调用方拿到 id 即已注册会话。
+        await sendTabsUpdate();
+        return { ok: true, data: { id: tab.id, url: tab.url || targetUrl } };
       } else if (msg.method === 'close' || msg.method === 'remove') {
         await chrome.tabs.remove(Number(msg.tabId));
         return { ok: true, data: { closed_tab_id: msg.tabId } };
@@ -219,6 +200,17 @@ async function handleSemantic(msg, sender) {
       }
       delete data._before_summary;
     }
+    if (msg.method === 'act') {
+      try {
+        const logRes = await chrome.scripting.executeScript({
+          target: { tabId }, world: 'MAIN',
+          func: () => { try { return (window.__cdp_bridge_console_logs || []).slice(-10); } catch (_) { return []; } }
+        });
+        const logs = Array.isArray(logRes?.[0]?.result) ? logRes[0].result : [];
+        const recent = logs.filter(item => Date.now() - (item?.timestamp || 0) < 5000).map(item => item?.message || item?.reason).filter(Boolean).slice(-5);
+        data.console_errors = recent.length ? recent : undefined;
+      } catch (_) {}
+    }
     data.tab_id = String(tabId);
     return { ok: true, data };
   } catch (e) {
@@ -239,13 +231,20 @@ function resolveBatchTabId(command, msg, sender) {
   return Number(raw);
 }
 
+const CDP_EXEC_TIMEOUT_MS = 10000;
+const BATCH_DEFAULT_BUDGET_MS = 20000;
+
 async function runBatch(msg, sender) {
   const R = [];
   let attached = null;
+  const budgetMs = Number.isFinite(Number(msg.budgetMs)) && Number(msg.budgetMs) > 0 ? Number(msg.budgetMs) : BATCH_DEFAULT_BUDGET_MS;
+  const deadline = Date.now() + budgetMs;
   const resolve$N = (params) => JSON.parse(JSON.stringify(params || {}).replace(/"\$(\d+)\.([^"]+)"/g,
     (_, i, path) => { let v = R[+i]; for (const k of path.split('.')) v = v[k]; return JSON.stringify(v); }));
   try {
     for (const c of msg.commands) {
+      if (!c || typeof c !== 'object') { R.push({ ok: false, error: 'invalid batch command' }); continue; }
+      if (Date.now() >= deadline) { R.push({ ok: false, error: 'Batch deadline exceeded before command' }); continue; }
       if (c.tabId === undefined && msg.tabId !== undefined) c.tabId = msg.tabId;
       if (c.cmd === 'tabs') {
         if (c.method !== undefined && c.method !== 'list' && c.method !== 'query') {
@@ -253,7 +252,7 @@ async function runBatch(msg, sender) {
           continue;
         }
         const tabs = (await chrome.tabs.query({})).filter(t => isScriptableTab(t));
-        R.push({ ok: true, data: tabs.map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active, windowId: t.windowId })) });
+        R.push({ ok: true, data: tabs.map(t => ({ id: t.id, url: t.url || t.pendingUrl, title: t.title, active: t.active, windowId: t.windowId })) });
       } else if (c.cmd === 'cdp') {
         const tabId = resolveBatchTabId(c, msg, sender);
         if (!tabId) {
@@ -262,7 +261,7 @@ async function runBatch(msg, sender) {
         }
         if (attached !== tabId) {
           try {
-            if (attached) { try { await chrome.debugger.detach({ tabId: attached }); } catch (_) {} attached = null; }
+            if (attached) { await safeDetach(attached); attached = null; }
             await chrome.debugger.attach({ tabId }, '1.3');
             attached = tabId;
           } catch (e) {
@@ -272,8 +271,17 @@ async function runBatch(msg, sender) {
         }
         try {
           const params = resolve$N(c.params || {});
-          const res = await chrome.debugger.sendCommand({ tabId }, c.method, params);
-          R.push({ ok: true, data: res });
+          const perMs = Math.max(50, Math.min(CDP_EXEC_TIMEOUT_MS, deadline - Date.now()));
+          const out = await withTimeout(chrome.debugger.sendCommand({ tabId }, c.method, params), perMs);
+          if (out.timedOut === true) {
+            R.push({ ok: false, error: 'CDP command timed out in batch after ' + Math.round(perMs) + 'ms' });
+            await safeDetach(tabId);
+            attached = null;
+          } else if ('error' in out) {
+            R.push({ ok: false, error: out.error?.message || String(out.error) });
+          } else {
+            R.push({ ok: true, data: out.value });
+          }
         } catch (e) {
           R.push({ ok: false, error: e.message });
         }
@@ -287,11 +295,17 @@ async function runBatch(msg, sender) {
         }
         try {
           if (attached === tabId) {
-            try { await chrome.debugger.detach({ tabId: attached }); } catch (_) {}
+            await safeDetach(attached);
             attached = null;
           }
-          const result = await executeJsInTab(tabId, c.code || c.script || '', true);
-          R.push(result?.ok ? { ok: true, data: result.data } : result);
+          const perMs = Math.max(50, Math.min(CDP_EXEC_TIMEOUT_MS, deadline - Date.now()));
+          const out = await withTimeout(executeJsInTab(tabId, c.code || c.script || '', true), perMs);
+          if (out.timedOut === true) {
+            R.push({ ok: false, error: 'JS command timed out in batch after ' + Math.round(perMs) + 'ms' });
+          } else {
+            const result = out.value;
+            R.push(result?.ok ? { ok: true, data: result.data } : (result || { ok: false, error: 'No result from JS command' }));
+          }
         } catch (e) {
           R.push({ ok: false, error: e.message });
         }
@@ -314,104 +328,123 @@ async function runBatch(msg, sender) {
   }
 }
 
+async function safeDetach(tabId) {
+  try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  const limit = new Promise(resolve => {
+    timer = setTimeout(() => resolve({ timedOut: true }), ms);
+  });
+  return Promise.race([
+    Promise.resolve(promise).then(value => ({ value }), error => ({ error })),
+    limit,
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function attachFreshDebugger(tabId) {
+  try {
+    await chrome.debugger.attach({ tabId }, '1.3');
+  } catch (e) {
+    const message = e?.message || String(e);
+    if (!/already attached/i.test(message)) throw e;
+    await safeDetach(tabId);
+    await chrome.debugger.attach({ tabId }, '1.3');
+  }
+}
+
+// Called INSIDE withDebuggerLock: timeout detaches and returns inside the task, so the lock chain always settles.
+async function runLockedCdp(tabId, method, params, timeoutMs, enqueuedAt, queueBudgetMs) {
+  if (Date.now() - enqueuedAt > queueBudgetMs) {
+    return { ok: false, error: 'CDP command timed out in debugger queue before attach' };
+  }
+  // Attach is also bounded and awaited inside the lock so no late attach/detach races a later session.
+  const att = await withTimeout(attachFreshDebugger(tabId), 3000);
+  if (att.timedOut === true) {
+    await safeDetach(tabId);
+    return { ok: false, error: 'chrome.debugger.attach timed out' };
+  }
+  if ('error' in att) return { ok: false, error: att.error?.message || String(att.error) };
+  try {
+    const out = await withTimeout(chrome.debugger.sendCommand({ tabId }, method, params || {}), timeoutMs);
+    if (out.timedOut === true) {
+      await safeDetach(tabId);
+      return { ok: false, error: `CDP command timed out in extension after ${timeoutMs}ms` };
+    }
+    if ('error' in out) return { ok: false, error: out.error?.message || String(out.error) };
+    return { ok: true, data: out.value };
+  } finally {
+    await safeDetach(tabId);
+  }
+}
 async function handleCDP(msg, sender) {
   const tabId = Number(msg.tabId === undefined ? sender?.tab?.id : msg.tabId);
   if (!tabId) return { ok: false, error: 'no tabId' };
-
-  // 增加 5s 超时保护，避免 Chromium debugger.attach 互斥时无限挂死
-  let timedOut = false;
-  const deadline = Date.now() + 5000;
-  const timeoutError = { ok: false, error: 'CDP command timed out in extension after 5s' };
-  const cdpPromise = withDebuggerLock(tabId, async () => {
-    if (timedOut || Date.now() >= deadline) return timeoutError;
-    let attached = false;
-    try {
-      await chrome.debugger.attach({ tabId }, '1.3');
-      attached = true;
-      if (timedOut || Date.now() >= deadline) return timeoutError;
-      const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
-      return { ok: true, data: result };
-    } catch (e) {
-      return { ok: false, error: e.message };
-    } finally {
-      if (attached) { try { await chrome.debugger.detach({ tabId }); } catch (_) {} }
-    }
-  });
-
-  let timeoutId;
-  const timeoutPromise = new Promise(resolve => {
-    timeoutId = setTimeout(() => {
-      timedOut = true;
-      resolve(timeoutError);
-    }, 5000);
-  });
-
-  try {
-    return await Promise.race([cdpPromise, timeoutPromise]);
-  } finally {
-    clearTimeout(timeoutId);
-    cdpPromise.catch(() => {});
-  }
+  const n = Number(msg.timeoutMs);
+  const timeoutMs = Number.isFinite(n) && n > 0 ? Math.min(n, 30000) : CDP_EXEC_TIMEOUT_MS;
+  const enqueuedAt = Date.now();
+  return withDebuggerLock(tabId, () => runLockedCdp(tabId, msg.method, msg.params || {}, timeoutMs, enqueuedAt, timeoutMs + 5000));
 }
 // Filter out chrome:// and other internal tabs that can't be scripted
-const isScriptable = url => url && /^https?:/.test(url);
-const isScriptableTab = tab => isScriptable(tab.url) || (extensionTabIds.has(tab.id) && tab.url === 'about:blank');
+const isScriptable = url => /^https?:/.test(url || '');
+const tabEffectiveUrl = tab => (tab && (tab.pendingUrl || tab.url)) || '';
+const isScriptableTab = tab => isScriptable(tabEffectiveUrl(tab)) || (extensionTabIds.has(tab.id) && tabEffectiveUrl(tab) === 'about:blank');
 
 // --- Shared page/CDP script builder core ---
-function buildExecScript(code, errorHandler) {
-  return `(async () => {
-    function smartProcessResult(result) {
-      if (result === null || result === undefined || typeof result !== 'object') return result;
-      try { if (result.window === result && result.document) return '[Window: ' + (result.location?.href || 'about:blank') + ']'; } catch(_){}
-      if (typeof jQuery !== 'undefined' && result instanceof jQuery) {
-        const elements = []; for (let i = 0; i < result.length; i++) { if (result[i] && result[i].nodeType === 1) elements.push(result[i].outerHTML); } return elements;
-      }
-      if (result instanceof NodeList || result instanceof HTMLCollection) {
-        const elements = []; for (let i = 0; i < result.length; i++) { if (result[i] && result[i].nodeType === 1) elements.push(result[i].outerHTML); } return elements;
-      }
-      if (result.nodeType === 1) return result.outerHTML;
-      if (!Array.isArray(result) && typeof result === 'object' && 'length' in result && typeof result.length === 'number') {
-        const firstElement = result[0];
-        if (firstElement && firstElement.nodeType === 1) {
-          const elements = []; const length = Math.min(result.length, 100);
-          for (let i = 0; i < length; i++) { const elem = result[i]; if (elem && elem.nodeType === 1) elements.push(elem.outerHTML); } return elements;
-        }
-      }
-      try { return JSON.parse(JSON.stringify(result, function(key, value) { if (typeof value === 'object' && value !== null) { if (value.nodeType === 1) return value.outerHTML; if (value === window || value === document) return '[Object]'; try { if (value.window === value && value.document) return '[Window]'; } catch(_){} } return value; })); } catch (e) { return '[无法序列化: ' + e.message + ']'; }
+function smartProcessBridgeResult(result) {
+  if (result === null || result === undefined || typeof result !== 'object') return result;
+  try { if (result.window === result && result.document) return '[Window: ' + (result.location?.href || 'about:blank') + ']'; } catch(_){}
+  if (typeof jQuery !== 'undefined' && result instanceof jQuery) {
+    const elements = []; for (let i = 0; i < result.length; i++) { if (result[i] && result[i].nodeType === 1) elements.push(result[i].outerHTML); } return elements;
+  }
+  if (result instanceof NodeList || result instanceof HTMLCollection) {
+    const elements = []; for (let i = 0; i < result.length; i++) { if (result[i] && result[i].nodeType === 1) elements.push(result[i].outerHTML); } return elements;
+  }
+  if (result.nodeType === 1) return result.outerHTML;
+  if (!Array.isArray(result) && typeof result === 'object' && 'length' in result && typeof result.length === 'number') {
+    const firstElement = result[0];
+    if (firstElement && firstElement.nodeType === 1) {
+      const elements = []; const length = Math.min(result.length, 100);
+      for (let i = 0; i < length; i++) { const elem = result[i]; if (elem && elem.nodeType === 1) elements.push(elem.outerHTML); } return elements;
     }
-    try {
-      const jsCode = ${JSON.stringify(code)}.trim();
-      const lines = jsCode.split(/\\r?\\n/).filter(l => l.trim());
-      const lastLine = lines.length > 0 ? lines[lines.length - 1].trim() : '';
-      const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-      let r;
-      function _air(c) { const ls = c.split(/\\r?\\n/); let i = ls.length - 1; while (i >= 0 && !ls[i].trim()) i--; if (i < 0) return c; const t = ls[i].trim(); if (/^(return |return;|return$|let |const |var |if |if\\(|for |for\\(|while |while\\(|switch|try |throw |class |function |async |import |export |\\/\\/|})/.test(t)) return c; ls[i] = ls[i].match(/^(\\s*)/)[1] + 'return ' + t; return ls.join('\\n'); }
-      if (lastLine.startsWith('return')) {
-        r = await (new AsyncFunction(jsCode))();
-      } else {
-        try { r = eval(jsCode); if (r instanceof Promise) r = await r; } catch (e) {
-          if (e instanceof SyntaxError && (/return/i.test(e.message) || /await/i.test(e.message))) { r = await (new AsyncFunction(_air(jsCode)))(); } else throw e;
-        }
-      }
-      return { ok: true, data: smartProcessResult(r) };
-    } catch (e) {
-      ${errorHandler}
-    }
-  })()`;
+  }
+  try { return JSON.parse(JSON.stringify(result, function(key, value) { if (typeof value === 'object' && value !== null) { if (value.nodeType === 1) return value.outerHTML; if (value === window || value === document) return '[Object]'; try { if (value.window === value && value.document) return '[Window]'; } catch(_){} } return value; })); } catch (e) { return '[无法序列化: ' + e.message + ']'; }
+}
+
+// Shared by page-side AsyncFunction fallback and CDP fallback wrapper.
+function autoReturnBody(code) {
+  const ls = String(code).split(/\r?\n/);
+  let i = ls.length - 1;
+  while (i >= 0 && !ls[i].trim()) i--;
+  if (i < 0) return code;
+  const t = ls[i].trim();
+  if (/^(return\b|let\b|const\b|var\b|if\b|for\b|while\b|do\b|switch\b|try\b|throw\b|class\b|function\b|async\b|import\b|export\b|else\b|case\b|break\b|continue\b|\/\/|})/.test(t)) return code;
+  if (/^await\b/.test(t) && t.includes(';')) return code;
+  if (t.includes(';') && !/^[([!'"\d]/.test(t)) return code;
+  ls[i] = ls[i].match(/^(\s*)/)[1] + 'return ' + t;
+  return ls.join('\n');
 }
 
 function buildPageScript(code) {
-  return buildExecScript(code, `
-      const errMsg = e.message || String(e);
-      return { ok: false, error: { name: e.name || 'Error', message: errMsg, stack: e.stack || '' },
-        csp: errMsg.includes('Refused to evaluate') || errMsg.includes('unsafe-eval') || errMsg.includes('Content Security Policy') };
-  `);
-}
-
-function buildCdpScript(code) {
-  return buildExecScript(code, `
-      return { ok: false, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } };
-  `);
+  return `(async () => {
+    const __smartProcessResult = ${smartProcessBridgeResult.toString()};
+    const _air = ${autoReturnBody.toString()};
+    try {
+      const rawCode = ${JSON.stringify(code)};
+      const jsCode = rawCode.trim();
+      const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+      let r;
+      try { r = eval(jsCode); if (r instanceof Promise) r = await r; }
+      catch (e) {
+        if (e instanceof SyntaxError && (/return/i.test(e.message) || /await/i.test(e.message))) { r = await (new AsyncFunction(_air(rawCode)))(); } else throw e;
+      }
+      return { ok: true, data: __smartProcessResult(r) };
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      return { ok: false, csp: (e && e.name) === 'EvalError' || /Refused to evaluate|unsafe-eval|Content Security Policy/i.test(msg), error: { name: (e && e.name) || 'Error', message: msg, stack: (e && e.stack) || '' } };
+    }
+  })()`;
 }
 
 // --- WebSocket Client for TMWebDriver ---
@@ -492,47 +525,87 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
+function isCspErrorText(text) {
+  return /Refused to evaluate|unsafe-eval|Content Security Policy|EvalError/i.test(String(text || ''));
+}
+
+async function evalCdpOnce(tabId, expression, timeoutMs) {
+  const sent = await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+    expression, awaitPromise: true, returnByValue: true
+  }), timeoutMs);
+  if (sent.timedOut === true) return { timedOut: true };
+  if ('error' in sent) throw sent.error;
+  return { timedOut: false, res: sent.value };
+}
+
+function cdpValueResult(res) {
+  if (res?.exceptionDetails) {
+    const ex = res.exceptionDetails.exception;
+    const desc = ex?.description || res.exceptionDetails.text || 'CDP Error';
+    const syntax = ex?.className === 'SyntaxError' || /SyntaxError/.test(desc);
+    return { syntax, error: { name: ex?.className || 'Error', message: desc, stack: desc } };
+  }
+  return { value: res?.result ? res.result.value : undefined };
+}
+
+// Direct Runtime.evaluate (native completion values, no inner eval needed under strict CSP).
+async function runCdpFallback(tabId, code) {
+  let attached = false;
+  try {
+    await chrome.debugger.attach({ tabId }, '1.3');
+    attached = true;
+    const first = await evalCdpOnce(tabId, code, CDP_EXEC_TIMEOUT_MS);
+    if (first.timedOut) return { ok: false, error: { name: 'TimeoutError', message: 'CDP fallback timed out', stack: '' } };
+    const r1 = cdpValueResult(first.res);
+    if (!r1.error) return { ok: true, data: r1.value === undefined ? null : r1.value };
+    // SyntaxError is thrown at parse time before any statement runs; safe to retry with an async wrapper for return/await.
+    if (r1.syntax && /return|await/i.test(code)) {
+      const wrapped = '(async () => {\n' + autoReturnBody(code) + '\n})()';
+      const second = await evalCdpOnce(tabId, wrapped, CDP_EXEC_TIMEOUT_MS);
+      if (second.timedOut) return { ok: false, error: { name: 'TimeoutError', message: 'CDP fallback timed out', stack: '' } };
+      const r2 = cdpValueResult(second.res);
+      return r2.error ? { ok: false, error: r2.error } : { ok: true, data: r2.value === undefined ? null : r2.value };
+    }
+    return { ok: false, error: r1.error };
+  } catch (e) {
+    return { ok: false, error: { name: e?.name || 'Error', message: e?.message || String(e), stack: e?.stack || '' } };
+  } finally {
+    if (attached) await safeDetach(tabId);
+  }
+}
+
 async function executeJsInTab(tabId, code, debuggerLockHeld = false) {
   let res;
   try {
     const result = await chrome.scripting.executeScript({
       target: { tabId },
       world: 'MAIN',
-      func: async (s) => await eval(s),
+      func: async (expr) => {
+        try { return await eval(expr); }
+        catch (e) {
+          return {
+            ok: false,
+            csp: (e && e.name) === 'EvalError' || isCspErrorText(e && e.message),
+            error: { name: (e && e.name) || 'Error', message: (e && e.message) || String(e), stack: (e && e.stack) || '' }
+          };
+        }
+      },
       args: [buildPageScript(code)]
     });
     res = result[0]?.result;
-    if (res === null || res === undefined) {
-      res = { ok: false, error: { name: 'Error', message: 'executeScript returned no result', stack: '' } };
-    }
   } catch (e) {
     const message = e.message || String(e);
-    res = { ok: false, error: { name: e.name || 'Error', message, stack: e.stack || '' } };
-    if (/Refused to evaluate|unsafe-eval|Content Security Policy/i.test(message)) res.csp = true;
+    res = { ok: false, error: { name: e.name || 'Error', message, stack: e.stack || '' }, csp: isCspErrorText(message) };
   }
-  if (res && !res.ok && res.csp) {
-    const runFallback = async () => {
-      let attached = false;
-      try {
-        await chrome.debugger.attach({ tabId }, '1.3');
-        attached = true;
-        return await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
-          expression: buildCdpScript(code), awaitPromise: true, returnByValue: true
-        });
-      } finally {
-        if (attached) { try { await chrome.debugger.detach({ tabId }); } catch (_) {} }
-      }
-    };
+  if (!res || typeof res !== 'object') {
+    res = { ok: false, error: { name: 'Error', message: 'executeScript returned no result', stack: '' } };
+  }
+  // Never replay a non-CSP failure (script may already have executed); only CSP blocks use debugger fallback.
+  if (!res.ok && (res.csp || isCspErrorText(res.error?.message || res.error))) {
     try {
-      const cdpRes = debuggerLockHeld ? await runFallback() : await withDebuggerLock(tabId, runFallback);
-      if (cdpRes.exceptionDetails) {
-        const desc = cdpRes.exceptionDetails.exception?.description || 'CDP Error';
-        res = { ok: false, error: { name: 'Error', message: desc, stack: desc } };
-      } else {
-        res = cdpRes.result.value;
-      }
+      res = debuggerLockHeld ? await runCdpFallback(tabId, code) : await withDebuggerLock(tabId, () => runCdpFallback(tabId, code));
     } catch (cdpErr) {
-      res = { ok: false, error: { name: 'Error', message: 'CDP fallback failed: ' + cdpErr.message, stack: '' } };
+      res = { ok: false, error: { name: 'Error', message: 'CDP fallback failed: ' + (cdpErr?.message || String(cdpErr)), stack: '' } };
     }
   }
   return res;
@@ -599,7 +672,7 @@ async function connectWS() {
     const tabs = (await chrome.tabs.query({})).filter(t => isScriptableTab(t));
     const msg = {
       type: 'ext_ready',
-      tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))
+      tabs: tabs.map(t => ({ id: t.id, url: t.pendingUrl || t.url, title: t.title }))
     };
     if (bridgeConfig.bridgeToken) msg.token = bridgeConfig.bridgeToken;
     wsSend(socket, msg);
@@ -655,19 +728,23 @@ chrome.runtime.onStartup.addListener(() => connectWS());
 chrome.runtime.onInstalled.addListener(() => connectWS());
 
 // Sync tab list on changes
+let tabsUpdateSeq = 0;
 async function sendTabsUpdate() {
+  const seq = ++tabsUpdateSeq;
   const socket = ws;
   if (!socket || socket.readyState !== WebSocket.OPEN) return;
   const tabs = (await chrome.tabs.query({})).filter(t => isScriptableTab(t));
+  // Drop out-of-order query snapshots so an older list can never overwrite a newer tab state.
+  if (seq !== tabsUpdateSeq) return;
   const msg = {
     type: 'tabs_update',
-    tabs: tabs.map(t => ({ id: t.id, url: t.url, title: t.title }))
+    tabs: tabs.map(t => ({ id: t.id, url: t.pendingUrl || t.url, title: t.title }))
   };
   if (bridgeConfig.bridgeToken) msg.token = bridgeConfig.bridgeToken;
   wsSend(socket, msg);
 }
 chrome.tabs.onUpdated.addListener((_, changeInfo) => {
-  if (changeInfo.status === 'complete') sendTabsUpdate();
+  if (changeInfo.status === 'complete' || changeInfo.url) sendTabsUpdate();
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   extensionTabIds.delete(Number(tabId));

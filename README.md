@@ -77,8 +77,15 @@ codex mcp add cdp-bridge uvx cdp-bridge@latest
 - 浏览器对话框改为非阻塞：`alert` 显示短暂提示，`confirm` 取消并返回 `false`，`prompt` 取消并返回 `null`。
 - `browser_batch` 可能返回 `partial` 和 `failures`，需逐项检查结果。超时只说明未在时限内收到回执，命令可能已送达；不要盲目重放点击、填写、导航等操作。
 - `browser_console_messages` 只返回最近的 `error` / `unhandledrejection` 缓存（最多 50 条），不是完整 DevTools Console 历史。
-- 多个 MCP 客户端可共用主桥（`18765` / `18766`）；后启动的实例可能通过 remote 模式代理。并发操作时建议显式传入目标标签页；连接丢失后的命令不会自动重放。
-- 只连接可信的 MCP 客户端。`browser_reload_extension` 只重载浏览器扩展，不会更新 Python MCP 进程；`uvx cdp-bridge@latest` 也不会读取当前工作区。
+- 多个 MCP 客户端可共用主桥（`18765` / `18766`）；后启动的实例可能通过 remote 模式代理。**多客户端并发时必须每次显式传入 `tab_id` / `switch_tab_id`**（`switch_tab` 后的隐式默认标签在同服务多会话间共享，会有串台竞态）；连接丢失后的命令不会自动重放。
+- 只连接可信的 MCP 客户端。`browser_reload_extension` 只重载浏览器扩展，不会更新 Python MCP 进程；`uvx cdp-bridge@latest` 也不会读取当前工作区。修改 `server.py`、`simphtml.py` 或 `TMWebDriver.py` 后需重启 Python MCP/主桥进程才会生效。
+- `browser_new_tab` 省略 `url` 时默认打开主桥本地 HTTP 服务提供的空白页（`/blank`，可立即执行 JS）；`browser_new_tab` 与 `browser_navigate` 仅接受 `http(s)` URL，其他协议（`data:`、`javascript:`、`file:` 等）返回 `error` 且不创建/不跳转标签。
+- `browser_navigate` 等到目标 URL 提交且文档至少 `interactive` 后才返回 `success`（最长约 10s）；不可达/错误页或超时返回非 `success`，不会重发导航。Hash 跳转使用浏览器原生导航，不再额外合成重复的 `hashchange`/`popstate`。
+- `browser_execute_js` 默认 `no_monitor=false`（DOM 变化监控，单次额外约 1s 以上开销），高频调用建议显式传 `no_monitor: true`；纯 JSON 数组/对象字符串按 JS 字面量求值，含 `cmd` 的 JSON 对象仍按扩展/CDP 指令路由。
+- `browser_act` 的 `fill` 会回读校验写入值，若被浏览器清空/钳制（如非法 `date/time`）或违反原生约束（如非法 `email/url/range`）会恢复原值、不派发 `input/change` 并返回 `error`；原生单选 `<select>` 支持 option value 或 label。`scroll` 优先滚目标元素，否则滚最近可滚动祖先或窗口。`click`/`hover`/`press` 为合成事件（`isTrusted=false`）：不触发 CSS `:hover`，`press` 不插入文本字符（输入文本请用 `fill`）。
+- `browser_wait` 遇到 JS 语法错误（`SyntaxError`）立即返回 `status: "error"`，正常等待条件未满足才返回 `status: "timeout"`；选定标签后至少探测 1 次（`timeout=0` 仍为单次探测）。
+- 返回 JSON 中的 `status` 目前按工具区分：`success` / `error`，以及 `execute_js` 的 `failed`、`batch` 的 `partial`、`act` 的 `stale`、`wait`/`navigate`/`batch` 的 `timeout`。业务失败时 MCP 协议层 `isError` 通常为 `false`（参数 schema 校验失败或未知工具才为 `true`），请解析文本 JSON 的 `status` 判断结果。
+- 隐私：`browser_scan`（HTML 与纯文本）和 `browser_observe` 均不输出 `password` 输入框的值。严格 CSP（禁止 `unsafe-eval`）页面下脚本执行类工具会自动通过 CDP `Runtime.evaluate` 回退执行。
 
 ## 本地运行与测试
 

@@ -190,6 +190,77 @@ async function semanticPageOperation(request) {
     const tag = el.tagName.toLowerCase();
     return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
   };
+  const isOptionDisabled = option => Boolean(option.disabled ||
+    (option.parentElement?.tagName === 'OPTGROUP' && option.parentElement.disabled));
+  const matchSelectOption = (el, fillValue) => {
+    const options = Array.from(el.options || []);
+    const byValue = options.find(option => String(option.value ?? '') === fillValue);
+    if (byValue) return { option: byValue };
+    const label = normalize(fillValue);
+    const byLabel = options.filter(option => normalize(option.textContent || option.label) === label);
+    if (byLabel.length === 1) return { option: byLabel[0] };
+    return {
+      error: byLabel.length ? 'Ambiguous option label in select. Use the option value instead.' : 'Option not found in select.'
+    };
+  };
+  const setNativeValue = (el, value) => {
+    const prototype = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(prototype, 'value');
+    if (descriptor && descriptor.set) descriptor.set.call(el, value);
+    else el.value = value;
+  };
+  const filledValueError = (el, value) => {
+    const actual = String(el.value ?? '');
+    const type = String(el.type || '').toLowerCase();
+    const want = String(value).trim();
+    if (type === 'color') {
+      if (!/^#[0-9a-f]{6}$/i.test(want) || actual.toLowerCase() !== want.toLowerCase()) return 'Color expects #rrggbb (got ' + (actual || 'empty') + ')';
+      return null;
+    }
+    if (type === 'range') {
+      const n = Number(want), got = Number(actual);
+      if (!want || !Number.isFinite(n) || !Number.isFinite(got) || Math.abs(n - got) > 1e-6) return 'Range value was rejected or clamped to ' + actual;
+    }
+    if (want !== '' && actual === '') return 'Browser rejected value (value became empty after fill)';
+    if (['text', 'search', 'url', 'tel', 'password'].includes(type) || el instanceof HTMLTextAreaElement) {
+      if (actual !== String(value)) return 'Browser changed value unexpectedly: ' + JSON.stringify(actual.slice(0, 80));
+    }
+    if (typeof el.checkValidity === 'function' && !el.checkValidity()) return 'Value fails native constraint validation';
+    return null;
+  };
+  const applyFillValue = (el, value, isSelect, selectOption) => {
+    if (isSelect) {
+      const options = Array.from(el.options || []);
+      const index = selectOption ? options.indexOf(selectOption) : -1;
+      if (index < 0) return 'Option is no longer available.';
+      el.selectedIndex = index;
+      const optionValue = String(selectOption.value ?? '');
+      if (el.value !== optionValue) el.value = optionValue;
+      return null;
+    }
+    if (el.isContentEditable) { el.textContent = value; return null; }
+    const previousValue = String(el.value ?? '');
+    setNativeValue(el, value);
+    const problem = filledValueError(el, value);
+    if (problem) { setNativeValue(el, previousValue); return problem; }
+    return null;
+  };
+  const canScrollY = node => {
+    if (!node || typeof node.scrollHeight !== 'number') return false;
+    const style = typeof getComputedStyle === 'function' ? (getComputedStyle(node) || {}) : (node.style || {});
+    const oy = String(style.overflowY || style.overflow || '');
+    return /(auto|scroll|overlay)/.test(oy) && node.scrollHeight > (node.clientHeight || 0) + 1;
+  };
+  const scrollContainerFor = el => {
+    if (el === document.body || el === document.documentElement) return window;
+    if (canScrollY(el)) return el;
+    let cur = el.parentElement || null;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (canScrollY(cur)) return cur;
+      cur = cur.parentElement || null;
+    }
+    return window;
+  };
 
   const candidates = () => {
     const selector = 'button, a[href], input:not([type="hidden"]), textarea, select, summary, [role="button"], [role="link"], [role="textbox"], [role="menuitem"], [role="tab"], [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [onclick], .el-button, [class*="-btn"], [class*="btn-"], .button, .btn';
@@ -273,11 +344,11 @@ async function semanticPageOperation(request) {
   const state = request.page_revision ? store.get(request.page_revision) : null;
   if (!state || location.href !== state.url || Date.now() > state.expiresAt) {
     if (state) store.delete(request.page_revision);
-    return { status: 'stale', error: 'Observation expired or page changed. Call browser_observe again.' };
+    return { status: 'error', code: 'stale', error: 'Observation expired or page changed. Call browser_observe again.' };
   }
   const target = state.refs.get(request.ref);
   if (!target || !visible(target.el) || signatureOf(target.el) !== target.signature) {
-    return { status: 'stale', error: 'Target changed or disappeared. Call browser_observe again.' };
+    return { status: 'error', code: 'stale', error: 'Target changed or disappeared. Call browser_observe again.' };
   }
   const el = target.el;
   if (isDisabled(el)) {
@@ -286,14 +357,24 @@ async function semanticPageOperation(request) {
   if (!['click', 'fill', 'press', 'scroll', 'hover'].includes(request.action)) {
     return { status: 'error', error: 'action must be click, fill, press, scroll, or hover.' };
   }
+  let isSelect = false;
+  let selectOption = null;
   if (request.action === 'fill') {
     let fillValue = String(request.value ?? '');
+    isSelect = el.tagName === 'SELECT';
     const textInput = el instanceof HTMLInputElement && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'hidden'].includes(el.type);
-    if (!textInput && !(el instanceof HTMLTextAreaElement) && !el.isContentEditable) {
+    if (!isSelect && !textInput && !(el instanceof HTMLTextAreaElement) && !el.isContentEditable) {
       return { status: 'error', error: 'Target cannot be filled.' };
     }
     if (el.readOnly || el.hasAttribute('readonly')) {
       return { status: 'error', error: 'Target is read-only.' };
+    }
+    if (isSelect) {
+      if (el.multiple) return { status: 'error', error: 'Multiple select is not supported for fill.' };
+      const matched = matchSelectOption(el, fillValue);
+      if (matched.error) return { status: 'error', error: matched.error };
+      if (isOptionDisabled(matched.option)) return { status: 'error', error: 'Option is disabled.' };
+      selectOption = matched.option;
     }
     if (el instanceof HTMLInputElement && el.type.toLowerCase() === 'number') {
       const value = fillValue.trim();
@@ -375,50 +456,37 @@ async function semanticPageOperation(request) {
       }
       await new Promise(r => setTimeout(r, 100));
     } else if (request.action === 'scroll') {
-      const val = String(request.value || 'down').toLowerCase();
-      const scrollTarget = (el === document.body || el === document.documentElement) ? window : el;
+      const val = String(request.value || 'down').toLowerCase().trim();
+      const scrollTarget = scrollContainerFor(el);
+      const winHeight = (document.documentElement && document.documentElement.scrollHeight) || (document.body && document.body.scrollHeight) || 0;
       if (val === 'top') {
         if (scrollTarget === window) window.scrollTo({ top: 0, behavior: 'instant' });
         else scrollTarget.scrollTop = 0;
       } else if (val === 'bottom') {
-        if (scrollTarget === window) window.scrollTo({ top: document.body.scrollHeight, behavior: 'instant' });
-        else scrollTarget.scrollTop = scrollTarget.scrollHeight;
+        if (scrollTarget === window) window.scrollTo({ top: winHeight, behavior: 'instant' });
+        else scrollTarget.scrollTop = scrollTarget.scrollHeight || 0;
       } else {
-        const px = parseInt(val, 10) || (val === 'up' ? -300 : 300);
+        const n = Number(val);
+        const px = (val !== '' && Number.isFinite(n)) ? n : (val === 'up' ? -300 : 300);
         if (scrollTarget === window) window.scrollBy({ top: px, behavior: 'instant' });
-        else scrollTarget.scrollTop += px;
+        else scrollTarget.scrollTop = (scrollTarget.scrollTop || 0) + px;
       }
       await new Promise(r => setTimeout(r, 100));
     } else {
       const value = String(request.value ?? '');
       try { el.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' }); } catch (_) {}
       if (typeof el.focus === 'function') el.focus();
-      if (!el.isConnected) return { status: 'stale', error: 'Target changed or disappeared. Call browser_observe again.' };
+      if (!el.isConnected) return { status: 'error', code: 'stale', error: 'Target changed or disappeared. Call browser_observe again.' };
       if (isDisabled(el)) return { status: 'error', error: 'Target is disabled.' };
       if (el.readOnly || el.hasAttribute('readonly')) return { status: 'error', error: 'Target is read-only.' };
-      if (el.isContentEditable) {
-        el.textContent = value;
-        try {
-          el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: value }));
-        } catch (_) {
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      } else {
-        const prototype = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        const descriptor = Object.getOwnPropertyDescriptor(prototype, 'value');
-        if (descriptor && descriptor.set) {
-          descriptor.set.call(el, value);
-        } else {
-          el.value = value;
-        }
-        try {
-          el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: value }));
-        } catch (_) {
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-        el.dispatchEvent(new Event('change', { bubbles: true }));
+      const fillError = applyFillValue(el, value, isSelect, selectOption);
+      if (fillError) return { status: 'error', error: fillError };
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: value }));
+      } catch (_) {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
       }
+      el.dispatchEvent(new Event('change', { bubbles: true }));
     }
     // A click can navigate immediately; waiting in the page would lose the result.
     if (request.action === 'fill') await new Promise(resolve => setTimeout(resolve, 80));

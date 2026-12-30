@@ -25,7 +25,7 @@ function harness(options = {}) {
     { id: 1, url: 'https://one.test', title: 'one', active: true, windowId: 10 },
     { id: 2, url: 'https://two.test', title: 'two', active: false, windowId: 10 }
   ];
-  const runtime = { onInstalled: hook(), onMessage: hook(), onStartup: hook(), reload() {} };
+  const runtime = { onInstalled: hook(), onMessage: hook(), onStartup: hook(), reload() {}, getURL: (p = '') => 'chrome-extension://test-ext/' + p };
   const chrome = {
     runtime,
     declarativeNetRequest: { updateDynamicRules: async rules => { calls.dnr.push(rules); } },
@@ -37,8 +37,11 @@ function harness(options = {}) {
       get: async id => tabs.find(tab => tab.id === Number(id)) || { id: Number(id), windowId: 10, url: '' },
       update: async (id, changes) => {
         calls.tabsUpdate.push({ id, changes });
-        const tab = tabs.find(item => item.id === Number(id)) || { id: Number(id), windowId: 10 };
-        return { ...tab, ...changes };
+        let tab = tabs.find(item => item.id === Number(id));
+        if (!tab) { tab = { id: Number(id), windowId: 10 }; tabs.push(tab); }
+        Object.assign(tab, changes);
+        if ('url' in changes) delete tab.pendingUrl;
+        return tab;
       },
       create: async optionsForTab => {
         const id = Math.max(0, ...tabs.map(tab => Number(tab.id) || 0)) + 1;
@@ -47,7 +50,7 @@ function harness(options = {}) {
         calls.tabsCreate.push(optionsForTab);
         return tab;
       },
-      remove: async () => {},
+      remove: async id => { const i = tabs.findIndex(item => item.id === Number(id)); if (i >= 0) tabs.splice(i, 1); },
       captureVisibleTab: async (...args) => { calls.capture.push(args); return 'data:image/png;base64,visible'; }
     },
     windows: { update: async (...args) => { calls.windowsUpdate.push(args); } },
@@ -138,7 +141,7 @@ test('batch execute_js uses the shared MAIN-world chain and preserves Promise re
 test('single and batch JS share the CSP CDP fallback without replaying the page script', async () => {
   const make = () => harness({
     executeResult: async () => { throw new Error('Refused to evaluate string as JavaScript because unsafe-eval is not allowed'); },
-    sendResult: async () => ({ result: { value: { ok: true, data: 4 } } })
+    sendResult: async () => ({ result: { value: 4 } })
   });
   const batchHarness = make();
   const batch = await batchHarness.context.handleBatch({
@@ -156,7 +159,7 @@ test('single and batch JS share the CSP CDP fallback without replaying the page 
 test('batch detaches a prior same-tab CDP session before JS CSP fallback', async () => {
   const h = harness({
     executeResult: async () => { throw new Error('unsafe-eval blocked'); },
-    sendResult: async () => ({ result: { value: { ok: true, data: 4 } } })
+    sendResult: async () => ({ result: { value: 4 } })
   });
   const result = await h.context.handleBatch({
     tabId: 2,
@@ -253,22 +256,56 @@ test('tabs_update does not send an old snapshot to a replacement socket', async 
   assert.equal(replacement.sent.length, 0);
 });
 
-test('queued CDP timeout prevents a late attach and send', async () => {
-  let release;
+test('timed-out CDP command detaches and releases lock so next CDP command succeeds', async () => {
   const h = harness({
-    setTimeout: (fn, ms, ...args) => ms === 5000 ? setTimeout(fn, 0, ...args) : setTimeout(fn, ms, ...args)
+    sendResult: async (target, method) => {
+      if (method === 'Slow.hang') return new Promise(() => {});
+      return { value: 42 };
+    }
   });
-  const blocker = h.context.withDebuggerLock(2, () => new Promise(resolve => { release = resolve; }));
-  while (!release) await Promise.resolve();
-  const result = await h.context.handleCDP({ tabId: 2, method: 'Runtime.evaluate', params: {} }, {});
-  release();
-  await blocker;
-  await new Promise(resolve => setTimeout(resolve, 0));
+  const t0 = Date.now();
+  const first = await h.context.handleCDP({ tabId: 2, method: 'Slow.hang', params: {}, timeoutMs: 80 }, {});
+  assert.equal(first.ok, false);
+  assert.match(first.error, /timed out/);
+  assert.ok(Date.now() - t0 < 1500);
+  const second = await h.context.handleCDP({ tabId: 2, method: 'Runtime.evaluate', params: {}, timeoutMs: 500 }, {});
+  assert.equal(second.ok, true);
+  assert.equal(second.data.value, 42);
+  assert.ok(h.calls.detach.length >= 1);
+});
+
+test('expired queued CDP task skips attach and send', async () => {
+  const h = harness();
+  const result = await h.context.runLockedCdp(2, 'Runtime.evaluate', {}, 1000, Date.now() - 10000, 500);
   assert.equal(result.ok, false);
-  assert.match(result.error, /timed out/);
+  assert.match(result.error, /queue/);
   assert.equal(h.calls.attach.length, 0);
   assert.equal(h.calls.send.length, 0);
 });
+
+test('batch budget stops hanging CDP and remaining commands without leaking locks', async () => {
+  const h = harness({
+    sendResult: async (target, method) => {
+      if (method === 'Slow.hang') return new Promise(() => {});
+      return { value: 7 };
+    },
+    executeResult: async () => [{ result: { ok: true, data: 'js-ok' } }]
+  });
+  const t0 = Date.now();
+  const batch = await h.context.handleBatch({
+    tabId: 2, budgetMs: 60,
+    commands: [{ cmd: 'cdp', method: 'Slow.hang' }, { cmd: 'js', code: '1+1' }, { cmd: 'js', code: '2+2' }]
+  }, {});
+  assert.ok(Date.now() - t0 < 1500);
+  assert.equal(batch.results.length, 3);
+  assert.equal(batch.results[0].ok, false);
+  assert.equal(batch.results[1].ok, false);
+  assert.equal(batch.results[2].ok, false);
+  const after = await h.context.handleCDP({ tabId: 2, method: 'Runtime.evaluate', params: {}, timeoutMs: 500 }, {});
+  assert.equal(after.ok, true);
+});
+
+
 
 test('non-CSP scripting errors do not replay a possibly delivered script', async () => {
   const h = harness({ executeResult: async () => { throw new Error('page switched during execution'); } });
@@ -315,7 +352,191 @@ test('only extension-created about:blank tabs enter the session list', async () 
   assert.equal(after.data.some(tab => tab.id === created.data.id), true);
   await h.context.handleExtMessage({ cmd: 'tabs', method: 'navigate', tabId: created.data.id, url: 'https://new.test/' }, {});
   assert.equal(h.calls.tabsUpdate.some(call => call.id === created.data.id), true);
+  await h.chrome.tabs.remove(created.data.id);
   h.chrome.tabs.onRemoved.listener(created.data.id);
   const removed = await h.context.handleExtMessage({ cmd: 'tabs', method: 'list' }, {});
   assert.equal(removed.data.some(tab => tab.id === created.data.id), false);
+});
+
+test('tabs create over WS emits tabs_update with pendingUrl before create result', async () => {
+  const myTabs = [{ id: 1, url: 'https://one.test/', title: 'one', active: true, windowId: 10 }];
+  const h = harness({ tabs: myTabs });
+  h.chrome.tabs.create = async opts => {
+    const tab = { id: 77, url: '', pendingUrl: opts.url || 'chrome-extension://test-ext/blank.html', title: '', active: true, windowId: 10 };
+    myTabs.push(tab);
+    return tab;
+  };
+  while (h.sockets.length === 0) await new Promise(resolve => setTimeout(resolve, 0));
+  const socket = h.sockets[0];
+  socket.readyState = 1;
+  await socket.onmessage({ data: JSON.stringify({ id: 'req-1', tabId: 1, code: JSON.stringify({ cmd: 'tabs', method: 'create', url: 'https://brand-new.test/' }) }) });
+  const frames = socket.sent.map(item => JSON.parse(item)).filter(item => item.type !== 'ping');
+  const updateIdx = frames.findIndex(f => f.type === 'tabs_update' && f.tabs.some(t => t.id === 77));
+  const resultIdx = frames.findIndex(f => f.type === 'result' && f.id === 'req-1');
+  assert.ok(updateIdx >= 0, 'tabs_update with new pendingUrl tab sent');
+  assert.ok(resultIdx > updateIdx, 'result sent after tabs_update');
+  const upd = frames[updateIdx];
+  assert.equal(upd.tabs.find(t => t.id === 77).url, 'https://brand-new.test/');
+});
+
+test('default create uses loopback master /blank page that is scriptable', async () => {
+  const h = harness();
+  const res = await h.context.handleExtMessage({ cmd: 'tabs', method: 'create' }, {});
+  assert.equal(res.ok, true);
+  assert.equal(h.calls.tabsCreate[0].url, 'http://127.0.0.1:18766/blank');
+  const list = await h.context.handleExtMessage({ cmd: 'tabs', method: 'list' }, {});
+  assert.equal(list.data.some(t => t.id === res.data.id), true);
+});
+
+test('hash navigation relies on native chrome.tabs.update without injecting synthetic events', async () => {
+  const h = harness();
+  const res = await h.context.handleExtMessage({ cmd: 'tabs', method: 'navigate', tabId: 2, url: 'https://two.test/#sec' }, {});
+  assert.equal(res.ok, true);
+  assert.equal(h.calls.tabsUpdate.some(c => c.id === 2 && c.changes.url === 'https://two.test/#sec'), true);
+  assert.equal(h.calls.execute.length, 0);
+});
+
+test('autoReturnBody preserves side effects after single-line await and returns pure expressions', async () => {
+  const h = harness();
+  const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+  const body = h.context.autoReturnBody;
+  globalThis.__airSide = 0;
+  await new AsyncFunction(body('await Promise.resolve(1); globalThis.__airSide = 9; \'end\''))();
+  assert.equal(globalThis.__airSide, 9);
+  assert.equal(await new AsyncFunction(body('await Promise.resolve(5)'))(), 5);
+  assert.equal(await new AsyncFunction(body('return 42'))(), 42);
+  assert.equal(await new AsyncFunction(body('(() => { const x = 3; return x * 2; })()'))(), 6);
+  assert.equal(await new AsyncFunction(body('const a = 1;\na * 3'))(), 3);
+  delete globalThis.__airSide;
+});
+
+test('CSP fallback never uses eval and retries return/await via async wrapper without replaying runtime errors', async () => {
+  const sentExpressions = [];
+  const h = harness({
+    executeResult: async () => {
+      return [{ result: { ok: false, csp: true, error: { name: 'EvalError', message: 'Refused to evaluate string' } } }];
+    },
+    sendResult: async (target, method, params) => {
+      sentExpressions.push(params.expression);
+      if (sentExpressions.length === 1) {
+        return { exceptionDetails: { text: 'Uncaught SyntaxError: Illegal return statement', exception: { className: 'SyntaxError', description: 'SyntaxError: Illegal return statement' } } };
+      }
+      return { result: { value: 'ok-after-wrap' } };
+    }
+  });
+  const res = await h.context.handleBatch({ tabId: 2, commands: [{ cmd: 'js', code: 'await Promise.resolve(1); return 2;' }] }, {});
+  assert.equal(res.results[0].ok, true);
+  assert.equal(res.results[0].data, 'ok-after-wrap');
+  assert.equal(sentExpressions.length, 2);
+  assert.equal(sentExpressions[0].includes('eval('), false);
+  assert.equal(sentExpressions[1].includes('eval('), false);
+  assert.equal(sentExpressions[1].startsWith('(async () => {'), true);
+
+  const nonReplay = [];
+  const h2 = harness({
+    executeResult: async () => [{ result: { ok: false, csp: true, error: { name: 'EvalError', message: 'unsafe-eval' } } }],
+    sendResult: async (t, m, p) => {
+      nonReplay.push(p.expression);
+      return { exceptionDetails: { exception: { className: 'Error', description: 'Error: user runtime failure' } } };
+    }
+  });
+  const r2 = await h2.context.handleBatch({ tabId: 2, commands: [{ cmd: 'js', code: 'sideEffect(); return 1;' }] }, {});
+  assert.equal(r2.results[0].ok, false);
+  assert.equal(nonReplay.length, 1);
+});
+
+test('late sendCommand settlement after timeout never detaches the next command session', async () => {
+  let releaseLate;
+  const late = new Promise(resolve => { releaseLate = resolve; });
+  let currentMode = 'hang';
+  let maxInFlight = 0, inFlight = 0;
+  const h = harness({
+    sendResult: async (target, method) => {
+      inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        if (currentMode === 'hang') await late;
+        return { value: currentMode === 'hang' ? 'late' : 'next-ok' };
+      } finally { inFlight -= 1; }
+    },
+    detach: async () => { if (inFlight > 0) throw new Error('detached while a newer send is running'); }
+  });
+  const first = await h.context.handleCDP({ tabId: 2, method: 'Runtime.evaluate', params: {}, timeoutMs: 60 }, {});
+  assert.equal(first.ok, false);
+  currentMode = 'ok';
+  const second = await h.context.handleCDP({ tabId: 2, method: 'Runtime.evaluate', params: {}, timeoutMs: 500 }, {});
+  releaseLate();
+  await late;
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(second.ok, true);
+  assert.equal(second.data.value, 'next-ok');
+});
+
+test('sendTabsUpdate drops stale overlapping query snapshots', async () => {
+  const gates = [];
+  const myTabs = [{ id: 1, url: 'https://one.test/', title: 'one', active: true, windowId: 10 }];
+  const h = harness({ tabs: myTabs, query: tabs => new Promise(resolve => gates.push(() => resolve([...tabs]))) });
+  while (h.sockets.length === 0) await new Promise(resolve => setTimeout(resolve, 0));
+  const socket = h.sockets[0];
+  socket.readyState = 1;
+  socket.sent.length = 0;
+  const p1 = h.context.sendTabsUpdate();
+  const p2 = h.context.sendTabsUpdate();
+  while (gates.length < 2) await Promise.resolve();
+  gates[1](); await p2;
+  gates[0](); await p1;
+  const updates = socket.sent.map(s => JSON.parse(s)).filter(f => f.type === 'tabs_update');
+  assert.equal(updates.length, 1, 'only the latest snapshot is sent');
+});
+
+test('handleSemantic act attaches MAIN-world recent console_errors (including console.error)', async () => {
+  const now = Date.now();
+  const h = harness({
+    executeResult: async (details, calls) => {
+      if (details.world === 'MAIN') {
+        return [{ result: [
+          { type: 'console.error', message: 'main-console-error-ok', timestamp: now },
+          { type: 'error', message: 'Uncaught Error: main-throw-ok', timestamp: now - 100 }
+        ] }];
+      }
+      if (calls.execute.filter(c => c.world !== 'MAIN').length === 1) {
+        return [{ result: { status: 'success', _before_summary: { url: 'https://a.test/', title: 'a', lines: [] } } }];
+      }
+      return [{ result: { status: 'success', url: 'https://a.test/', title: 'a', lines: [] } }];
+    }
+  });
+  const res = await h.context.handleSemantic({ tabId: 2, method: 'act', action: 'click', wait_ms: 0 }, {});
+  assert.equal(res.ok, true);
+  assert.deepEqual(Array.from(res.data.console_errors), ['main-console-error-ok', 'Uncaught Error: main-throw-ok']);
+});
+
+test('disable_dialogs captures console.error, keeps console passthrough, tracks true total beyond 50, and widens timing buffer', async () => {
+  const ddSource = fs.readFileSync(new URL('../src/cdp_bridge/tmwd_cdp_bridge/disable_dialogs.js', import.meta.url), 'utf8');
+  const listeners = {};
+  const origCalls = [];
+  const fakeConsole = { error: (...args) => origCalls.push(args), log() {}, warn() {} };
+  let bufferSize = 0;
+  const fakeWindow = {
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    setTimeout, clearTimeout
+  };
+  const fakeDocument = {
+    getElementById: () => null, createElement: () => ({ style: {}, set textContent(v) {} }),
+    documentElement: { appendChild() {} }, head: { appendChild() {} }, body: { appendChild() {} }
+  };
+  const ctx = {
+    window: fakeWindow, document: fakeDocument, console: fakeConsole,
+    performance: { setResourceTimingBufferSize: n => { bufferSize = n; } },
+    setTimeout, clearTimeout, requestAnimationFrame: () => {}
+  };
+  vm.runInNewContext(ddSource, ctx);
+  vm.runInNewContext(ddSource, ctx);
+  fakeConsole.error('first-error', { code: 7 });
+  assert.equal(origCalls.length, 1, 'original console.error still called exactly once');
+  assert.equal(bufferSize, 2000);
+  for (let i = 0; i < 60; i++) fakeConsole.error('e-' + i);
+  const logs = fakeWindow.__cdp_bridge_console_logs;
+  assert.equal(logs.length, 50);
+  assert.equal(fakeWindow.__cdp_bridge_console_total, 61);
+  assert.equal(logs[0].type, 'console.error');
+  assert.equal(logs[0].message, 'e-10');
 });

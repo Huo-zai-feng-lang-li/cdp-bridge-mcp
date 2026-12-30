@@ -2,12 +2,21 @@
 
 import asyncio
 import json
+import tempfile
 import threading
 import unittest
+from contextvars import ContextVar
+from pathlib import Path
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, mock_open, patch
 
 from cdp_bridge import server
+from mcp.types import CallToolResult, ImageContent, TextContent
+try:
+    from _helpers import unwrap_json, unwrap_tool
+except ImportError:
+    from tests._helpers import unwrap_json, unwrap_tool
 
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 JPEG = "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k="
@@ -34,7 +43,7 @@ class DriverInitTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_initialization_is_retryable_and_reported_as_json(self):
         replacement = object()
         with patch.object(server, "driver", None), patch.object(server, "TMWebDriver", side_effect=[RuntimeError("busy"), replacement]):
-            result = json.loads(await server.browser_new_tab())
+            result = unwrap_json(await server.browser_new_tab())
             self.assertEqual(result["status"], "error")
             self.assertIn("busy", result["msg"])
             self.assertIs(server.get_driver(), replacement)
@@ -53,7 +62,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(p.stop)
 
     async def call_tool(self, tool, *args, **kwargs):
-        return json.loads(await tool(*args, **kwargs))
+        return unwrap_json(await tool(*args, **kwargs))
+
+    async def call_raw(self, tool, *args, **kwargs):
+        return await tool(*args, **kwargs)
+
+    async def call_with_meta(self, tool, *args, **kwargs):
+        return unwrap_tool(await tool(*args, **kwargs))
 
     def assert_route(self, expected):
         args, kwargs = self.driver.execute_js.call_args
@@ -64,7 +79,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.driver.execute_js.side_effect = [
             {"data": {"id": 33}}, {"data": {"closed_tab_id": 11}},
             {"data": {"status": "success"}}, {"data": {"status": "success"}},
-            {"data": {"id": 11}}, {"data": {"data": PNG}},
+            {"data": {"id": 11}},
+            {"data": {"result": {"value": {"href": "https://example.test/", "ready": "complete"}}}},
+            {"data": {"data": PNG}},
             {"data": []}, {"data": "reloading extension"},
         ]
         for tool, args, kwargs, target in [
@@ -191,6 +208,36 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["tab_id"], "22")
         self.assertEqual(result["status"], "timeout")
 
+    async def test_wait_retries_until_requested_tab_registers(self):
+        late = dict(self.tabs[0], id="33", url="https://example.test/late")
+        self.driver.get_all_sessions.side_effect = [self.tabs, [*self.tabs, late]]
+        now = [0.0]
+        clock = SimpleNamespace(monotonic=lambda: now[0])
+        async def sleep(delay):
+            now[0] += delay
+        with patch.object(server, "time", clock), patch.object(server.asyncio, "sleep", sleep):
+            result = await self.call_tool(server.browser_wait, "ready()", timeout=1, interval=0.1, switch_tab_id="33")
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["tab_id"], "33")
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(self.driver.execute_js.call_args.kwargs["session_id"], "33")
+        self.assertEqual(self.driver.get_all_sessions.call_count, 2)
+
+    async def test_wait_reports_missing_tab_after_timeout_budget(self):
+        self.driver.get_all_sessions.return_value = self.tabs
+        now = [0.0]
+        clock = SimpleNamespace(monotonic=lambda: now[0])
+        async def sleep(delay):
+            now[0] += delay
+        with patch.object(server, "time", clock), patch.object(server.asyncio, "sleep", sleep):
+            result = await self.call_tool(server.browser_wait, "ready()", timeout=0.5, interval=0.1, switch_tab_id="33")
+        self.assertEqual(result["status"], "error")
+        self.assertIn("not found or disconnected", result["msg"])
+        self.assertIn("not found or disconnected", result["error"])
+        self.assertNotIn("attempts", result)
+        self.driver.execute_js.assert_not_called()
+        self.assertGreaterEqual(self.driver.get_all_sessions.call_count, 2)
+
     async def test_batch_recognizes_nested_failures_but_not_js_payload_fields(self):
         commands = [{"cmd": "semantic"}, {"cmd": "cdp", "tabId": 11}, {"cmd": "js"}, {"cmd": "js"}]
         rows = [{"ok": True, "data": {"status": "stale", "error": "expired"}},
@@ -219,8 +266,20 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.call_tool(server.browser_screenshot)
                 self.assertEqual(result["status"], "error")
         self.driver.execute_js.return_value = {"data": {"data": PNG}}
-        result = await self.call_tool(server.browser_screenshot)
-        self.assertEqual(result, {"status": "success", "format": "png", "base64": PNG})
+        raw = await self.call_raw(server.browser_screenshot)
+        self.assertIsInstance(raw, CallToolResult)
+        self.assertFalse(raw.isError)
+        imgs = [c for c in raw.content if isinstance(c, ImageContent)]
+        self.assertEqual(len(imgs), 1)
+        self.assertEqual(imgs[0].data, PNG)
+        self.assertEqual(imgs[0].mimeType, "image/png")
+        result = unwrap_json(raw)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["format"], "png")
+        self.assertNotIn("base64", result)
+        self.assertLess(len(json.dumps(result)), 600)
+        with_b64 = await self.call_tool(server.browser_screenshot, include_base64=True)
+        self.assertEqual(with_b64["base64"], PNG)
 
     async def test_json_command_routes_monitor_and_rejects_conflicts(self):
         script = json.dumps({"cmd": "cdp", "method": "DOM.getDocument", "tabId": 11})
@@ -247,7 +306,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             second = await self.call_tool(server.browser_save_image, screenshot)
             explicit = await self.call_tool(server.browser_save_image, screenshot, "fixed.png")
             self.driver.execute_js.return_value = {"data": {"data": JPEG}}
-            legacy = await self.call_tool(server.browser_screenshot)
+            legacy = await self.call_tool(server.browser_screenshot, include_base64=True)
             archived = await self.call_tool(server.browser_save_image, json.dumps({"result": json.dumps(legacy)}))
         self.assertEqual(legacy["format"], "jpeg")
         self.assertTrue(archived["saved_path"].endswith(".jpeg"))
@@ -355,3 +414,277 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("http(s)", tabs["hint"])
         self.assertEqual(observe["status"], "error")
         self.driver.execute_js.assert_not_called()
+
+
+    async def test_navigate_waits_for_target_commit_and_never_replays(self):
+        probes = [
+            {"data": {"result": {"value": {"href": "https://example.test/old", "ready": "complete"}}}},
+            {"data": {"result": {"value": {"href": "https://example.test/slow", "ready": "interactive"}}}},
+        ]
+        def dispatch(payload, **kwargs):
+            cmd = json.loads(payload)
+            if cmd.get("cmd") == "tabs":
+                return {"data": {"id": 22, "url": "https://example.test/slow"}}
+            return probes.pop(0)
+        self.driver.execute_js.side_effect = dispatch
+        result = await self.call_tool(server.browser_navigate, "https://example.test/slow")
+        self.assertEqual(result["status"], "success")
+        sent = [json.loads(c.args[0]) for c in self.driver.execute_js.call_args_list]
+        self.assertEqual(sum(1 for item in sent if item.get("cmd") == "tabs"), 1)
+        self.assertEqual(len(probes), 0)
+
+    async def test_navigate_error_page_and_stalled_load_are_not_success(self):
+        with patch.object(server, "NAVIGATE_READY_SECONDS", 0.05):
+            def error_probe(payload, **kwargs):
+                cmd = json.loads(payload)
+                if cmd.get("cmd") == "tabs":
+                    return {"data": {"id": 22, "url": "http://127.0.0.1:1/x"}}
+                raise RuntimeError("Frame with ID 0 is showing error page")
+            self.driver.execute_js.side_effect = error_probe
+            result = await self.call_tool(server.browser_navigate, "http://127.0.0.1:1/x")
+            self.assertEqual(result["status"], "error")
+            self.assertIn("Navigation failed", result["msg"])
+
+            self.driver.execute_js.reset_mock()
+            def slow_probe(payload, **kwargs):
+                cmd = json.loads(payload)
+                if cmd.get("cmd") == "tabs":
+                    return {"data": {"id": 22}}
+                return {"data": {"result": {"value": {"href": "https://example.test/", "ready": "complete"}}}}
+            self.driver.execute_js.side_effect = slow_probe
+            result = await self.call_tool(server.browser_navigate, "https://example.test/slow")
+            self.assertEqual(result["status"], "timeout")
+            sent = [json.loads(c.args[0]) for c in self.driver.execute_js.call_args_list]
+            self.assertEqual(sum(1 for item in sent if item.get("cmd") == "tabs"), 1)
+
+    async def test_navigate_and_new_tab_reject_unsupported_schemes_without_dispatch(self):
+        for url in ("data:text/html,<h1>x</h1>", "javascript:alert(1)", "file:///C:/x", "mailto:a@b", "about:blank"):
+            for tool, kwargs in ((server.browser_new_tab, {"url": url}), (server.browser_navigate, {"url": url})):
+                with self.subTest(tool=tool.__name__, url=url):
+                    self.driver.execute_js.reset_mock()
+                    result = await self.call_tool(tool, **kwargs)
+                    self.assertEqual(result["status"], "error")
+                    self.assertNotIn("data:text", result["msg"])
+                    self.driver.execute_js.assert_not_called()
+        self.assertEqual((await self.call_tool(server.browser_navigate, ""))["status"], "error")
+        self.driver.execute_js.return_value = {"data": {"id": 33, "url": "chrome-extension://x/blank.html"}}
+        self.assertEqual((await self.call_tool(server.browser_new_tab, ""))["status"], "success")
+
+    async def test_execute_js_wraps_json_values_but_keeps_commands(self):
+        with patch.object(server.simphtml, "execute_js_rich", return_value={"status": "success"}) as run:
+            for raw, expected_value in (("[1,2,3]", [1, 2, 3]), ('{"a":1}', {"a": 1}), ("  []  ", [])):
+                await self.call_tool(server.browser_execute_js, raw, no_monitor=True)
+                wrapped = run.call_args.args[0]
+                self.assertTrue(wrapped.startswith("(") and wrapped.endswith(")"))
+                self.assertEqual(json.loads(wrapped[1:-1]), expected_value)
+            for code in ('{"cmd":"cdp","method":"Runtime.evaluate"}', "[1,2].map(x=>x)"):
+                await self.call_tool(server.browser_execute_js, code, no_monitor=True)
+                self.assertEqual(run.call_args.args[0], code)
+
+    async def test_wait_syntax_error_fails_fast_and_runtime_ref_error_retries(self):
+        self.driver.execute_js.side_effect = Exception("{'message': 'Unexpected token', 'name': 'SyntaxError'}")
+        result = await self.call_tool(server.browser_wait, "let = =", timeout=5, switch_tab_id="22")
+        self.assertEqual((result["status"], result["attempts"]), ("error", 1))
+        self.driver.execute_js.assert_called_once()
+
+        self.driver.execute_js.reset_mock()
+        self.driver.execute_js.side_effect = [
+            Exception("{'message': 'readyVar is not defined', 'name': 'ReferenceError'}"),
+            {"data": True},
+        ]
+        result = await self.call_tool(server.browser_wait, "readyVar", timeout=2, interval=0.01, switch_tab_id="22")
+        self.assertEqual((result["status"], result["attempts"]), ("success", 2))
+
+    async def test_wait_slow_handshake_still_probes_once_within_configured_timeout(self):
+        async def slow_snapshot(token):
+            await asyncio.sleep(0.03)
+            return self.driver, self.tabs
+        self.driver.execute_js.return_value = {"data": False}
+        with patch.object(server, "_snapshot", side_effect=slow_snapshot):
+            result = await self.call_tool(server.browser_wait, "false", timeout=0.01, switch_tab_id="22")
+        self.assertEqual((result["status"], result["attempts"]), ("timeout", 1))
+        self.driver.execute_js.assert_called_once()
+        self.assertLessEqual(self.driver.execute_js.call_args.kwargs["timeout"], 0.01)
+        self.assertEqual(self.driver.execute_js.call_args.kwargs["session_id"], "22")
+
+    async def test_batch_passes_budget_ms_to_extension(self):
+        self.driver.execute_js.return_value = {"data": [{"ok": True, "data": 1}]}
+        result = await self.call_tool(server.browser_batch, [{"cmd": "js", "code": "1"}], timeout=3)
+        self.assertEqual(result["status"], "success")
+        sent = json.loads(self.driver.execute_js.call_args.args[0])
+        self.assertEqual(sent["budgetMs"], 3000)
+
+
+    async def test_contract_isError_matches_status_and_preserves_structured_shape(self):
+        raw_err = await self.call_raw(server.browser_close_tab, tab_id="999999999")
+        self.assertIsInstance(raw_err, CallToolResult)
+        self.assertTrue(raw_err.isError)
+        self.assertEqual(unwrap_json(raw_err)["status"], "error")
+        self.assertIsInstance(raw_err.structuredContent, dict)
+        self.assertIn("result", raw_err.structuredContent)
+
+        raw_ok = await self.call_raw(server.browser_get_tabs)
+        self.assertIsInstance(raw_ok, str)
+        self.assertEqual(json.loads(raw_ok)["status"], "success")
+
+        self.driver.execute_js.return_value = {"data": [{"ok": True, "data": 1}, {"ok": False, "error": "no"}]}
+        part_meta = await self.call_with_meta(server.browser_batch, [{"cmd": "js"}, {"cmd": "js"}])
+        self.assertTrue(part_meta[1])
+        self.assertEqual(part_meta[0]["status"], "partial")
+        self.assertEqual(part_meta[0]["failures"][0]["index"], 1)
+
+    async def test_execute_js_max_chars_guard_and_limits(self):
+        with patch.object(server.simphtml, "execute_js_rich", return_value={"status": "success", "js_return": "x" * 200000, "tab_id": "22"}):
+            r1 = await self.call_tool(server.browser_execute_js, "'x'", no_monitor=True)
+            self.assertEqual(len(r1["js_return"]), 100000)
+            self.assertTrue(r1["truncated"])
+            self.assertEqual(r1["original_chars"], 200000)
+            r2 = await self.call_tool(server.browser_execute_js, "'x'", no_monitor=True, max_chars=1500)
+            self.assertEqual(len(r2["js_return"]), 1500)
+            r3 = await self.call_tool(server.browser_execute_js, "'x'", no_monitor=True, max_chars=999)
+            self.assertEqual(r3["status"], "error")
+        with patch.object(server.simphtml, "execute_js_rich", return_value={"status": "success", "js_return": [0] * 200000}):
+            r4 = await self.call_tool(server.browser_execute_js, "[0]", no_monitor=True)
+            self.assertTrue(r4["truncated"])
+            self.assertTrue(r4["js_return_serialized"])
+
+    async def test_per_mcp_session_default_tab_isolation_concurrent(self):
+        cv = ContextVar("fake_mcp_sess")
+        with patch.object(server.mcp, "get_context", side_effect=lambda: SimpleNamespace(session=cv.get())):
+            async def worker(sess, target_tid):
+                cv.set(sess)
+                await server.browser_switch_tab(target_tid)
+                await asyncio.sleep(0.002)
+                raw = await server.browser_observe(limit=1)
+                data = unwrap_json(raw)
+                return str(data.get("session_seen"))
+            def obs_resp(payload, **kwargs):
+                return {"data": {"status": "success", "session_seen": json.loads(payload)["tabId"]}}
+            self.driver.execute_js.side_effect = obs_resp
+            class FakeSession:
+                pass
+            sessions = [FakeSession() for _ in range(4)]
+            expected = [str(11 if i % 2 == 0 else 22) for i in range(40)]
+            got = await asyncio.gather(*[worker(sessions[i % 4], 11 if i % 2 == 0 else 22) for i in range(40)])
+            self.assertEqual(got, expected)
+            # Shared legacy ctx default_session_id was not clobbered by real per-session switch_tab writes
+            self.assertEqual(self.ctx.default_session_id, "22")
+
+    async def test_console_and_network_tools_use_new_fields(self):
+        self.driver.execute_js.return_value = {"data": {"cached_errors": [], "total_errors": 73}}
+        con = await self.call_tool(server.browser_console_messages, tab_id="22")
+        self.assertEqual(con["data"]["total_errors"], 73)
+        self.assertIn("__cdp_bridge_console_total", self.driver.execute_js.call_args.args[0])
+
+        self.driver.execute_js.return_value = {"data": [{"url": "https://example.test/api", "type": "fetch", "status": 404}]}
+        net = await self.call_tool(server.browser_network_requests, limit=10, tab_id="22")
+        self.assertEqual(net["status"], "success")
+        self.assertEqual(net["requests"][0]["status"], 404)
+        code = self.driver.execute_js.call_args.args[0]
+        self.assertIn("responseStatus", code)
+        self.assertIn("setResourceTimingBufferSize(2000)", code)
+        self.assertIn("getEntriesByType('navigation')", code)
+
+    async def test_save_image_missing_base64_actionable_error_and_isError(self):
+        meta = await self.call_with_meta(server.browser_save_image, json.dumps({"status": "success", "format": "png"}))
+        self.assertTrue(meta[1])
+        self.assertEqual(meta[0]["status"], "error")
+        self.assertIn("include_base64=True", meta[0]["msg"])
+
+    async def test_screenshot_save_path_writes_real_png_and_returns_image_block(self):
+        self.driver.execute_js.return_value = {"data": {"data": PNG}}
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmpd:
+            target = str(Path(tmpd) / "direct.png")
+            raw = await self.call_raw(server.browser_screenshot, tab_id="22", save_path=target)
+            self.assertIsInstance(raw, CallToolResult)
+            self.assertFalse(raw.isError)
+            summary = unwrap_json(raw)
+            self.assertEqual(summary["status"], "success")
+            self.assertTrue(Path(summary["saved_path"]).is_file())
+            self.assertEqual(Path(summary["saved_path"]).read_bytes(), server.base64.b64decode(PNG))
+            self.assertTrue(any(isinstance(c, ImageContent) for c in raw.content))
+
+
+class SaveImageTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.default_dir = server.Path.cwd() / "blocked_screenshot_dir"
+        self.sink = mock_open()
+        self.mkdir_calls = []
+
+    def patch_image_fs(self, *, dirs=(), existing=(), mkdir_blocked=True):
+        calls = self.mkdir_calls
+
+        def mkdir(path, **kwargs):
+            calls.append(path)
+            if mkdir_blocked and path == self.default_dir:
+                raise PermissionError("blocked default directory")
+
+        def is_dir(path):
+            return path in dirs
+
+        def exists(path):
+            return path in existing
+
+        stack = ExitStack()
+        stack.enter_context(patch.object(server, "os", SimpleNamespace(environ={
+            "CDP_BRIDGE_SCREENSHOT_DIR": str(self.default_dir),
+        })))
+        stack.enter_context(patch.object(server, "open", self.sink, create=True))
+        stack.enter_context(patch.object(server.Path, "mkdir", mkdir))
+        stack.enter_context(patch.object(server.Path, "is_dir", is_dir))
+        stack.enter_context(patch.object(server.Path, "exists", exists))
+        stack.enter_context(patch.object(server.Path, "resolve", lambda path: path))
+        return stack
+
+    async def save_image(self, output_path=""):
+        return unwrap_json(await server.browser_save_image(json.dumps({"base64": PNG}), output_path))
+
+    async def test_absolute_file_never_creates_default_directory(self):
+        output_parent = server.Path.cwd() / "existing_parent"
+        output_file = output_parent / "shot.png"
+        with self.patch_image_fs(existing=(output_parent,)):
+            result = await self.save_image(str(output_file))
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(server.Path(result["saved_path"]), output_file)
+        self.assertEqual(result["size_bytes"], len(server.base64.b64decode(PNG)))
+        self.assertEqual(self.mkdir_calls, [])
+        self.sink.assert_called_once_with(output_file, "wb")
+        self.sink.return_value.write.assert_called_once_with(server.base64.b64decode(PNG))
+
+    async def test_existing_absolute_directory_gets_unique_image_name(self):
+        output_dir = server.Path.cwd() / "existing_output_dir"
+        with self.patch_image_fs(dirs=(output_dir,)):
+            result = await self.save_image(str(output_dir))
+        self.assertEqual(result["status"], "success")
+        saved = server.Path(result["saved_path"])
+        self.assertEqual(saved.parent, output_dir)
+        self.assertRegex(saved.name, r"^cdp_screenshot_\d{8}_\d{6}_[0-9a-f]{12}\.png$")
+        self.assertEqual(self.mkdir_calls, [])
+        self.sink.assert_called_once_with(saved, "xb")
+
+    async def test_absolute_file_without_parent_is_error_without_side_effects(self):
+        output_file = server.Path.cwd() / "missing_parent" / "shot.png"
+        with self.patch_image_fs():
+            result = await self.save_image(str(output_file))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("Parent directory does not exist", result["msg"])
+        self.assertEqual(self.mkdir_calls, [])
+        self.sink.assert_not_called()
+
+    async def test_relative_and_empty_output_still_create_default_dir(self):
+        relative_file = self.default_dir / "fixed.png"
+        with self.patch_image_fs(existing=(self.default_dir,), mkdir_blocked=False):
+            relative = await self.save_image("fixed.png")
+            self.assertEqual(relative["status"], "success")
+            self.assertEqual(server.Path(relative["saved_path"]), relative_file)
+            self.assertEqual(self.mkdir_calls, [self.default_dir])
+            self.sink.assert_called_once_with(relative_file, "wb")
+            self.sink.reset_mock()
+            self.mkdir_calls.clear()
+            auto = await self.save_image("")
+            self.assertEqual(auto["status"], "success")
+            saved = server.Path(auto["saved_path"])
+            self.assertEqual(saved.parent, self.default_dir)
+            self.assertRegex(saved.name, r"^cdp_screenshot_\d{8}_\d{6}_[0-9a-f]{12}\.png$")
+            self.assertEqual(self.mkdir_calls, [self.default_dir])
+            self.sink.assert_called_once_with(saved, "xb")

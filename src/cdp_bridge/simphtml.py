@@ -17,7 +17,8 @@ function createEnhancedDOMCopy() {
     }  
     if (sourceNode.nodeType === 3) return sourceNode.cloneNode(false);  
     const clone = sourceNode.cloneNode(false);
-    if ((sourceNode.tagName === 'INPUT' || sourceNode.tagName === 'TEXTAREA') && sourceNode.value) clone.setAttribute('value', sourceNode.value);
+    if (sourceNode.tagName === 'INPUT' && sourceNode.type === 'password') { clone.removeAttribute('value'); }
+    else if ((sourceNode.tagName === 'INPUT' || sourceNode.tagName === 'TEXTAREA') && sourceNode.value) clone.setAttribute('value', sourceNode.value);
     if (sourceNode.tagName === 'INPUT' && (sourceNode.type === 'radio' || sourceNode.type === 'checkbox') && sourceNode.checked) clone.setAttribute('checked', '');
     else if (sourceNode.tagName === 'SELECT' && sourceNode.value) clone.setAttribute('data-selected', sourceNode.value);  
     try { if (sourceNode.matches && sourceNode.matches(':-webkit-autofill')) { clone.setAttribute('data-autofilled', 'true'); if (!sourceNode.value) clone.setAttribute('value', '⚠️受保护-读tmwebdriver_sop的autofill章节提取'); } } catch(e) {}
@@ -110,6 +111,7 @@ function createEnhancedDOMCopy() {
     if (sourceNode.getAttribute && sourceNode.getAttribute('aria-hidden') === 'true' && !info.isVisible) {
       return null;
     }
+    nodeInfo.set(clone, info);
     if (info.isVisible || hasValidChildren || keep) {  
       childNodes.forEach(child => clone.appendChild(child));  
       return clone;  
@@ -175,12 +177,6 @@ function analyzeNode(node, pPathType='main') {
     if (isOverlay) handleOverlayContainer(childrenInfo, pathType);  
     else handlePartitionContainer(childrenInfo, pathType);  
 
-    console.log(`${isOverlay ? '覆盖' : '划分'}容器:`, node, `子元素数量: ${children.length}`);  
-    console.log('子元素及标记:', children.map(child => ({   
-      element: child,   
-      mark: child.dataset.mark || '无',  
-      info: getNodeInfo ? getNodeInfo(child) : undefined  
-    })));  
     for (const child of children)  
       if (!child.dataset.mark || child.dataset.mark[0] !== 'R') analyzeNode(child, pathType);  
   }  
@@ -189,7 +185,6 @@ function analyzeNode(node, pPathType='main') {
   function handlePartitionContainer(childrenInfo, pathType) {  
     childrenInfo.sort((a, b) => b.area - a.area);
     const totalArea = childrenInfo.reduce((sum, item) => sum + item.area, 0);  
-    console.log(childrenInfo[0].area / totalArea);
     const hasMainElement = childrenInfo.length >= 1 &&   
                           (childrenInfo[0].area / totalArea > 0.5) &&   
                           (childrenInfo.length === 1 || childrenInfo[0].area > childrenInfo[1].area * 2);  
@@ -232,7 +227,6 @@ function analyzeNode(node, pPathType='main') {
     const _efp = document.elementFromPoint(window.innerWidth/2, window.innerHeight/2);
     if (_efp) { let _el = _efp; while (_el) { const _h = childrenInfo.find(c => c.node.id && c.node.id === _el.id); if (_h) { _h.zIndex = 9999; break; } _el = _el.parentElement; } }
     const sorted = [...childrenInfo].sort((a, b) => b.zIndex - a.zIndex);  
-    console.log('排序后的子元素:', sorted);
     if (sorted.length === 0) return;  
     
     const top = sorted[0];  
@@ -302,7 +296,7 @@ const _fc = [...domCopy.querySelectorAll('*')].filter(el => {
 }).filter((el, _, arr) => !arr.some(o => o !== el && o.contains(el)))
   .sort((a, b) => (getNodeInfo(b).rect.width * getNodeInfo(b).rect.height) - (getNodeInfo(a).rect.width * getNodeInfo(a).rect.height))
   .slice(0, 2);
-_fc.forEach(el => { const r = getNodeInfo(el).rect; console.log('[simphtml] Hoisted fixed dialog:', el.tagName + (el.id ? '#'+el.id : '') + (el.className ? '.'+String(el.className).split(' ')[0] : ''), Math.round(r.width)+'x'+Math.round(r.height), Math.round(100*r.width*r.height/viewportArea)+'%'); el.parentNode.removeChild(el); domCopy.appendChild(el); });
+_fc.forEach(el => { el.parentNode.removeChild(el); domCopy.appendChild(el); });
 const result = analyzeNode(domCopy); 
 domCopy.querySelectorAll('[data-mark^="R:"]').forEach(el=>el.parentNode?.removeChild(el));  
 let root = domCopy;  
@@ -580,16 +574,6 @@ js_findMainList = r'''function findMainList(startElement = null) {
         // 总分 - 仍然保持100分左右的总分
         const totalScore = countScore + areaScore + uniformityScore + layoutScore + sizeScore;
 
-        if (totalScore > 100)
-            console.log(container, {
-                total: totalScore.toFixed(2),
-                count: countScore.toFixed(2),
-                areaRatio: areaRatio.toFixed(2),
-                area: areaScore.toFixed(2),
-                uniformity: uniformityScore.toFixed(2),
-                size: sizeScore.toFixed(2),
-                layout: layoutScore.toFixed(2)
-            });
 
         return totalScore;
     }'''
@@ -606,6 +590,8 @@ def optimize_html_for_tokens(html):
             elif len(tag['src']) > 30: tag['src'] = '__url__'  
         if tag.has_attr('href') and len(tag['href']) > 30: tag['href'] = '__link__'  
         if tag.has_attr('action') and len(tag['action']) > 30: tag['action'] = '__url__'
+        if tag.name == 'input' and str(tag.get('type', '')).lower() == 'password':
+            tag.attrs.pop('value', None)
         for a in ('value', 'title', 'alt'):
             if tag.has_attr(a) and isinstance(tag[a], str) and len(tag[a]) > 100: tag[a] = tag[a][:50] + ' ...'
         for attr in list(tag.attrs.keys()):  
@@ -893,8 +879,8 @@ def execute_js_rich(script, driver, no_monitor=False, session_id=None, token=Non
         if monitor_key:
             try: get_temp_texts(driver, session_id=session_id, token=token, monitor_key=monitor_key)
             except: pass
-        return {"status": "failed", "js_return": None, "tab_id": target_tab_id, "error": "execution cancelled"}
-    result = None;  error_msg = None;  reloaded = False; newTabs = []
+        return {"status": "error", "code": "cancelled", "js_return": None, "tab_id": target_tab_id, "error": "execution cancelled"}
+    result = None;  error_msg = None;  reloaded = False; newTabs = [];  is_timeout = False
     response = {}
     try:
         print(f"Executing JavaScript ({len(script)} chars)", file=sys.stderr)
@@ -914,13 +900,15 @@ def execute_js_rich(script, driver, no_monitor=False, session_id=None, token=Non
         result = response['data'] if 'data' in response else response.get('result')
         if not no_monitor: time.sleep(1)
     except Exception as e:
+        is_timeout = isinstance(e, TimeoutError)
         error = e.args[0] if e.args else str(e)
         if isinstance(error, dict): error.pop('stack', None)
         error_msg = str(error) or type(e).__name__
         print(f"Error: JavaScript execution failed ({type(e).__name__})", file=sys.stderr)
         if not isinstance(response, dict): response = {}
     rr = {
-        "status": "failed" if error_msg else "success",
+        "status": ("timeout" if is_timeout else "error") if error_msg else "success",
+        **({"code": "timeout" if is_timeout else ("reloaded" if reloaded else "js_error")} if error_msg else {}),
         "js_return": result,
         "tab_id": target_tab_id
     }  

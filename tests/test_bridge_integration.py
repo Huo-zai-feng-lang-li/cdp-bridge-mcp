@@ -2,6 +2,10 @@
 
 import asyncio
 import json
+try:
+    from _helpers import unwrap_json
+except ImportError:
+    from tests._helpers import unwrap_json
 import queue
 import unittest
 from unittest.mock import patch
@@ -32,7 +36,7 @@ class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         rows = [{"ok": True, "data": []}, {"ok": False, "error": "page changed"}]
 
         with patch.object(server, "driver", driver):
-            timeout = json.loads(await server.browser_batch(commands, tab_id="33", timeout=0.1))
+            timeout = unwrap_json(await server.browser_batch(commands, tab_id="33", timeout=0.1))
             self.assertEqual(timeout["status"], "timeout")
             self.assertEqual(timeout["results"], [])
             expired = outbox.get_nowait()
@@ -47,13 +51,13 @@ class BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             for frame in reversed(sent):
                 receive("ack", id=frame["id"])
                 receive("result", id=frame["id"], result=page if frame["tabId"] == 22 else rows)
-            observed, batch = map(json.loads, await calls)
-            tabs = json.loads(await server.browser_get_tabs())
+            observed, batch = map(unwrap_json, await calls)
+            tabs = unwrap_json(await server.browser_get_tabs())
 
         self.assertEqual(commands[1]["tabId"], 22)
         self.assertEqual({f["tabId"]: json.loads(f["code"]) for f in sent}, {
             22: {"cmd": "semantic", "method": "observe", "limit": 1, "tabId": 22},
-            33: {"cmd": "batch", "commands": commands, "tabId": 33},
+            33: {"cmd": "batch", "commands": commands, "budgetMs": 3000, "tabId": 33},
         })
         self.assertEqual(observed, page)
         self.assertEqual(batch["status"], "partial")

@@ -70,6 +70,34 @@ class FakeElement {
 }
 class FakeInput extends FakeElement {}
 class FakeTextArea extends FakeElement {}
+class FakeOption extends FakeElement {
+  constructor(options = {}) {
+    super('option', { text: options.text, value: options.value, disabled: options.disabled, parent: options.parent });
+    this.label = options.label || '';
+  }
+}
+class FakeSelect extends FakeElement {
+  constructor(options = {}) {
+    super('select', options);
+    this.multiple = Boolean(options.multiple);
+    this.options = (options.options || []).map(entry => {
+      const option = entry instanceof FakeOption ? entry : new FakeOption(entry);
+      if (!option.parentElement) option.parentElement = this;
+      return option;
+    });
+    const selectedIndex = this.options.findIndex(option => option.value === this.value);
+    this._selectedIndex = selectedIndex >= 0 ? selectedIndex : (this.options.length ? 0 : -1);
+    if (selectedIndex < 0 && this._selectedIndex >= 0) this.value = this.options[this._selectedIndex].value;
+  }
+  get selectedIndex() { return this._selectedIndex; }
+  set selectedIndex(index) {
+    const option = this.options[index];
+    if (option) {
+      this._selectedIndex = index;
+      this.value = option.value;
+    }
+  }
+}
 class FakeForm extends FakeElement {
   constructor(options = {}) { super('form', options); this.requestSubmitCount = 0; }
   requestSubmit() { this.requestSubmitCount += 1; }
@@ -306,5 +334,238 @@ test('rejects an observed target after it is disconnected', async () => {
   const observed = await run({ method: 'observe', limit: 10 });
   button.isConnected = false;
   const result = await run({ method: 'act', page_revision: observed.page_revision, ref: 'e1', action: 'click' });
-  assert.equal(result.status, 'stale');
+  assert.equal(result.status, 'error');
+  assert.equal(result.code, 'stale');
+});
+
+test('fills a select by option value and keeps the revision usable', async () => {
+  const select = new FakeSelect({ value: 'bj', options: [
+    { value: 'bj', text: '北京' },
+    { value: 'sh', text: '上海' },
+    { value: 'gz', text: '广州' }
+  ] });
+  const { run, observed, result } = await observeAndAct(select, 'fill', 'sh');
+  assert.equal(result.status, 'success');
+  assert.equal(observed.controls[0].role, 'combobox');
+  assert.equal(observed.controls[0].value, 'bj');
+  assert.equal(select.value, 'sh');
+  assert.equal(select.selectedIndex, 1);
+  assert.deepEqual(select.events.map(event => event.type), ['input', 'change']);
+  assert.equal(select.events.every(event => event.bubbles), true);
+  assert.equal(select.events[0].composed, true);
+  assert.equal(result.target_after.value, 'sh');
+  assert.equal(result.requires_observe, false);
+
+  const again = await run({ method: 'act', page_revision: observed.page_revision, ref: 'e1', action: 'fill', value: 'gz' });
+  assert.equal(again.status, 'success');
+  assert.equal(select.value, 'gz');
+  assert.equal(select.selectedIndex, 2);
+  assert.equal(again.target_after.value, 'gz');
+  assert.deepEqual(select.events.map(event => event.type), ['input', 'change', 'input', 'change']);
+});
+
+test('fills a select by normalized option label', async () => {
+  const select = new FakeSelect({ value: 'bj', options: [
+    { value: 'bj', text: '北京' },
+    { value: 'sh', text: ' 上海 ' }
+  ] });
+  const { result } = await observeAndAct(select, 'fill', '上海');
+  assert.equal(result.status, 'success');
+  assert.equal(select.value, 'sh');
+  assert.equal(select.selectedIndex, 1);
+  assert.equal(result.target_after.value, 'sh');
+});
+
+test('prefers option value over a matching option label', async () => {
+  const select = new FakeSelect({ value: 'bj', options: [
+    { value: 'bj', text: '北京' },
+    { value: 'sh', text: '上海' },
+    { value: 'other', text: 'sh' }
+  ] });
+  const { result } = await observeAndAct(select, 'fill', 'sh');
+  assert.equal(result.status, 'success');
+  assert.equal(select.value, 'sh');
+  assert.equal(select.selectedIndex, 1);
+});
+
+test('rejects missing select options without changing the value', async () => {
+  for (const value of ['missing', '不存在']) {
+    const select = new FakeSelect({ value: 'bj', options: [
+      { value: 'bj', text: '北京' },
+      { value: 'sh', text: '上海' }
+    ] });
+    const { result } = await observeAndAct(select, 'fill', value);
+    assert.equal(result.status, 'error');
+    assert.equal(result.error, 'Option not found in select.');
+    assert.equal(select.value, 'bj');
+    assert.equal(select.events.length, 0);
+  }
+});
+
+test('rejects ambiguous select option labels without changing the value', async () => {
+  const select = new FakeSelect({ value: 'bj', options: [
+    { value: 'bj', text: '北京' },
+    { value: 'sh1', text: '上海' },
+    { value: 'sh2', text: ' 上海 ' }
+  ] });
+  const { result } = await observeAndAct(select, 'fill', '上海');
+  assert.equal(result.status, 'error');
+  assert.match(result.error, /value/i);
+  assert.equal(select.value, 'bj');
+  assert.equal(select.selectedIndex, 0);
+  assert.equal(select.events.length, 0);
+});
+
+test('rejects disabled select options without changing the value', async () => {
+  const optionCases = [
+    { value: 'sh', text: '上海', disabled: true },
+    { value: 'sh', text: '上海', parent: new FakeElement('optgroup', { disabled: true }) }
+  ];
+  for (const option of optionCases) {
+    const select = new FakeSelect({ value: 'bj', options: [
+      { value: 'bj', text: '北京' },
+      option
+    ] });
+    const { result } = await observeAndAct(select, 'fill', 'sh');
+    assert.equal(result.status, 'error');
+    assert.equal(result.error, 'Option is disabled.');
+    assert.equal(select.value, 'bj');
+    assert.equal(select.selectedIndex, 0);
+    assert.equal(select.events.length, 0);
+  }
+});
+
+test('rejects fill on a disabled select', async () => {
+  const select = new FakeSelect({ value: 'bj', disabled: true, options: [
+    { value: 'bj', text: '北京' },
+    { value: 'sh', text: '上海' }
+  ] });
+  const { observed, result } = await observeAndAct(select, 'fill', 'sh');
+  assert.equal(observed.controls[0].disabled, true);
+  assert.equal(result.status, 'error');
+  assert.equal(result.error, 'Target is disabled.');
+  assert.equal(select.value, 'bj');
+  assert.equal(select.selectedIndex, 0);
+  assert.equal(select.events.length, 0);
+});
+
+test('rejects multiple select fills without changing the selection', async () => {
+  const select = new FakeSelect({ value: 'bj', multiple: true, options: [
+    { value: 'bj', text: '北京' },
+    { value: 'sh', text: '上海' }
+  ] });
+  const { result } = await observeAndAct(select, 'fill', 'sh');
+  assert.equal(result.status, 'error');
+  assert.equal(result.error, 'Multiple select is not supported for fill.');
+  assert.equal(select.value, 'bj');
+  assert.equal(select.selectedIndex, 0);
+  assert.equal(select.events.length, 0);
+});
+
+test('selects the matched duplicate-value option by index', async () => {
+  const select = new FakeSelect({ value: 'bj', options: [
+    { value: 'bj', text: '北京' },
+    { value: 'sh', text: '上海' },
+    { value: 'sh', text: '沪' }
+  ] });
+  const { result } = await observeAndAct(select, 'fill', '沪');
+  assert.equal(result.status, 'success');
+  assert.equal(select.selectedIndex, 2);
+  assert.equal(select.value, 'sh');
+  assert.equal(result.target_after.value, 'sh');
+});
+
+test('keeps plain text input fill behavior unchanged', async () => {
+  const input = new FakeInput('input', { type: 'text', value: 'old' });
+  const { result } = await observeAndAct(input, 'fill', 'new');
+  assert.equal(result.status, 'success');
+  assert.equal(input.value, 'new');
+  assert.deepEqual(input.events.map(event => event.type), ['input', 'change']);
+  assert.equal(input.events[0].composed, true);
+  assert.equal(result.target_after.value, 'new');
+});
+
+function normalizingInput(type, initial, normalize) {
+  const input = new FakeInput('input', { type, value: initial });
+  let cur = initial;
+  Object.defineProperty(input, 'value', {
+    configurable: true,
+    get() { return cur; },
+    set(v) { cur = normalize(String(v)); }
+  });
+  return input;
+}
+const firedFormEvents = el => el.events.filter(e => e.type === 'input' || e.type === 'change');
+
+test('fill restores date/time values wiped by browser normalization and emits no events', async () => {
+  const cases = [['date', '2026-12-29', 'not-a-date', /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/], ['time', '12:30', '25:99', /^([01]\d|2[0-3]):[0-5]\d$/]];
+  for (const [type, initial, bad, re] of cases) {
+    const input = normalizingInput(type, initial, v => re.test(v) ? v : '');
+    const { result } = await observeAndAct(input, 'fill', bad);
+    assert.equal(result.status, 'error');
+    assert.equal(input.value, initial);
+    assert.equal(firedFormEvents(input).length, 0);
+  }
+});
+
+test('fill accepts valid date/time and uppercase hex color normalization', async () => {
+  const d = normalizingInput('date', '', v => v);
+  assert.equal((await observeAndAct(d, 'fill', '2027-01-02')).result.status, 'success');
+  assert.equal(d.value, '2027-01-02');
+  const c = normalizingInput('color', '#336699', v => /^#[0-9a-fA-F]{6}$/.test(v) ? v.toLowerCase() : '#336699');
+  assert.equal((await observeAndAct(c, 'fill', '#FF0000')).result.status, 'success');
+  assert.equal(c.value, '#ff0000');
+});
+
+test('fill rejects clamped range values and restores prior value without events', async () => {
+  for (const bad of ['9999', '-10', 'not-a-number']) {
+    const r = normalizingInput('range', '10', v => Number.isNaN(Number(v)) ? '50' : String(Math.min(100, Math.max(0, Number(v)))));
+    const { result } = await observeAndAct(r, 'fill', bad);
+    assert.equal(result.status, 'error');
+    assert.equal(r.value, '10');
+    assert.equal(firedFormEvents(r).length, 0);
+  }
+  const ok = normalizingInput('range', '10', v => String(Number(v)));
+  assert.equal((await observeAndAct(ok, 'fill', '42')).result.status, 'success');
+  assert.equal(ok.value, '42');
+});
+
+test('fill rejects invalid email/url failing checkValidity and restores previous value', async () => {
+  const email = new FakeInput('input', { type: 'email', value: 'ok@example.com' });
+  email.checkValidity = () => email.value.includes('@') && !email.value.includes(' ');
+  const { result } = await observeAndAct(email, 'fill', 'bad email');
+  assert.equal(result.status, 'error');
+  assert.equal(email.value, 'ok@example.com');
+  assert.equal(firedFormEvents(email).length, 0);
+});
+
+test('scroll on a plain button ref scrolls the window and supports zero pixels', async () => {
+  const btn = new FakeElement('button', { text: 'Scroll me' });
+  const { context, run } = createOperation([btn]);
+  context.document.documentElement = { scrollHeight: 4000 };
+  context.scrollY = 0;
+  context.scrollTo = ({ top }) => { context.scrollY = top; };
+  context.scrollBy = ({ top }) => { context.scrollY += top; };
+  const obs = await run({ method: 'observe', limit: 5 });
+  assert.equal((await run({ method: 'act', page_revision: obs.page_revision, ref: 'e1', action: 'scroll', value: 'bottom' })).status, 'success');
+  assert.equal(context.scrollY, 4000);
+  await run({ method: 'act', page_revision: obs.page_revision, ref: 'e1', action: 'scroll', value: '0' });
+  assert.equal(context.scrollY, 4000);
+  await run({ method: 'act', page_revision: obs.page_revision, ref: 'e1', action: 'scroll', value: '-300' });
+  assert.equal(context.scrollY, 3700);
+  assert.equal(btn.scrollTop || 0, 0);
+});
+
+test('scroll on a button inside a scroll container scrolls nearest scrollable ancestor', async () => {
+  const box = new FakeElement('div', { style: { overflowY: 'auto' } });
+  box.scrollHeight = 2200; box.clientHeight = 200; box.scrollTop = 0;
+  const btn = new FakeElement('button', { text: 'Inner button', parent: box });
+  const { context, run } = createOperation([btn]);
+  context.scrollY = 0;
+  context.scrollTo = ({ top }) => { context.scrollY = top; };
+  context.scrollBy = ({ top }) => { context.scrollY += top; };
+  const obs = await run({ method: 'observe', limit: 5 });
+  await run({ method: 'act', page_revision: obs.page_revision, ref: 'e1', action: 'scroll', value: 'bottom' });
+  assert.equal(box.scrollTop, 2200);
+  assert.equal(context.scrollY, 0);
 });

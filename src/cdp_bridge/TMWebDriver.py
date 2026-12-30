@@ -265,6 +265,13 @@ class TMWebDriver:
     def start_http_server(self):
         self.app = app = bottle.Bottle()
 
+        @app.route("/blank", method=["GET"])
+        def blank_page():
+            from bottle import response
+            response.content_type = "text/html; charset=utf-8"
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            return "<!doctype html><html><head><meta charset=\"utf-8\"><title>CDP Bridge Blank</title></head><body></body></html>"
         @app.route("/api/longpoll", method=["GET", "POST"])
         def long_poll():
             data = request.json
