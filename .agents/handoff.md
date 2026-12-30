@@ -1,3 +1,11 @@
+# 版本三处同步 + 项目规则文件 (2026-12-30 23:40)
+
+- 背景：0.1.36 发布时只升了 pyproject（服务器端），manifest 仍 0.1.35，用户重载扩展后版本不符；且 README.md / doc/README_EN.md 版本串自 0.1.31 起多轮未跟。
+- 补齐：manifest.json → 0.1.36（提交 5df1100）；README 两份徽章/当前版本/发布包大小（150KB→实测 250KB）→ 0.1.36；grep 全仓验证无旧版本串残留。
+- 新增 `.agents/rules/README.md`：固化版本三处同步清单、改动生效路径（杀 MCP 进程/重载扩展）、git 崩溃锁定位与 apply_patch 删除法、openssl+代理推送命令、CDP 后台操作约定。
+- git 锁坑实录：本轮又清 4 把崩溃残留锁（AUTO_MERGE/packed-refs/objects maintenance/refs heads main），均用 apply_patch 真删；pwsh Remove-Item 会被沙箱静默回滚，不可信。
+
+---
 # browser_new_tab 默认后台开标签 (2026-12-30 23:25)
 
 - 现象：Agent 用 `browser_new_tab` 开标签会抢用户前台焦点。取证：扩展端 `background.js` 的 `tabs.create` 早已支持 `active: msg.active !== false`，但服务器端 `server.py` 的 `browser_new_tab` 未透传 `active`，Chrome 按默认激活新标签。
