@@ -13,6 +13,7 @@ let connecting = false;
 const extensionTabIds = new Set();
 const pausedTabs = new Set();
 const activeTabOps = new Map();
+const hudWaits = new Map(); // tabId -> one active entry per socket and wait ID
 // Display only: null while busy, otherwise the pending removal timer.
 const badgeTabs = new Map();
 const BADGE_HOLD_MS = 1500;
@@ -59,6 +60,11 @@ async function ensureHudContentScript(id) {
   }
 }
 
+function hudActivity(id, activeCount = activeTabOps.get(id) || 0) {
+  return activeCount > 0 && hudWaits.get(id)?.size === activeCount
+    ? { activeCount, waitOnly: true } : { activeCount };
+}
+
 function notifyTabHud(tabId, payload) {
   const id = Number(tabId);
   if (!Number.isInteger(id) || id <= 0) return;
@@ -73,7 +79,7 @@ function notifyTabHud(tabId, payload) {
     } else if (activeTabOps.delete(id)) {
       badgeTabs.set(id, setTimeout(() => removeBadgeTab(id), BADGE_HOLD_MS));
     }
-    payload = { ...payload, activeCount };
+    payload = { ...payload, ...hudActivity(id, activeCount) };
   }
   try {
     const p = chrome.tabs?.sendMessage?.(id, { type: 'cdp_bridge_hud', ...payload }, { frameId: 0 });
@@ -147,7 +153,7 @@ async function handleExtMessage(msg, sender) {
     const tabId = Number(msg.tabId === undefined ? sender?.tab?.id : msg.tabId);
     const data = { paused: pausedTabs.has(tabId) };
     // A new document may have missed the start notification for an in-flight command.
-    if (sender?.tab?.id === tabId) data.activeCount = activeTabOps.get(tabId) || 0;
+    if (sender?.tab?.id === tabId) Object.assign(data, hudActivity(tabId));
     return { ok: true, data };
   }
   if (msg.cmd === 'hud_pause_set') {
@@ -158,8 +164,10 @@ async function handleExtMessage(msg, sender) {
     if (!fromPopup && source !== tabId) return { ok: false, error: 'Only the local takeover controls can change pause state' };
     if (typeof msg.paused !== 'boolean') return { ok: false, error: 'Missing pause state' };
     const paused = msg.paused;
-    if (paused) pausedTabs.add(tabId);
-    else pausedTabs.delete(tabId);
+    if (paused) {
+      pausedTabs.add(tabId);
+      for (const wait of hudWaits.get(tabId) || []) endHudWait(wait);
+    } else pausedTabs.delete(tabId);
     updateActivityBadge();
     notifyTabHud(tabId, { paused });
     return { ok: true, data: { paused } };
@@ -647,6 +655,49 @@ async function executeJsInTab(tabId, code, debuggerLockHeld = false, expiresAt =
   return res;
 }
 
+function endHudWait(wait, tabRemoved = false) {
+  const waits = hudWaits.get(wait.tabId);
+  if (!waits?.delete(wait)) return;
+  clearTimeout(wait.timer);
+  if (!waits.size) hudWaits.delete(wait.tabId);
+  if (!tabRemoved) notifyTabHud(wait.tabId, { phase: 'end' });
+}
+
+function startHudProbe(sock, tabId, meta) {
+  if (typeof meta?.id !== 'string' || !/^[0-9a-f]{32}$/.test(meta.id) ||
+      ![meta.remainingMs, meta.intervalMs].every(ms => Number.isInteger(ms) && ms > 0 && ms <= 2147483647)) return;
+
+  const waits = hudWaits.get(tabId) || new Set();
+  const previous = [...waits].find(w => w.sock === sock && w.id === meta.id);
+  const started = Date.now();
+  const deadline = Math.min(previous?.deadline ?? Infinity, started + meta.remainingMs);
+  // Replace the entry, not its activity count. A late reply belongs to the old entry.
+  if (previous) {
+    clearTimeout(previous.timer);
+    waits.delete(previous);
+  }
+  const wait = { sock, tabId, id: meta.id, deadline };
+  waits.add(wait);
+  if (!previous) {
+    hudWaits.set(tabId, waits);
+    notifyTabHud(tabId, { phase: 'start', label: 'AI 正在等待页面…' });
+  }
+
+  // browser_wait can give up on a probe after 5s and retry even if the page is still running it.
+  const probeMs = 5000, deliverySlackMs = 500;
+  function guard(inFlightMs) {
+    clearTimeout(wait.timer);
+    const delay = Math.min(deadline - Date.now(), inFlightMs + meta.intervalMs + deliverySlackMs);
+    wait.timer = setTimeout(() => endHudWait(wait), Math.max(0, delay));
+  }
+  guard(probeMs);
+  return res => {
+    if (!waits.has(wait) || Date.now() - started >= probeMs) return;
+    if (res?.ok ? res.data : res?.error?.name === 'SyntaxError') endHudWait(wait);
+    else guard(0);
+  };
+}
+
 async function handleWsExec(data, sock) {
   const tabId = data.tabId;
   console.log('[TMWD-WS] Exec request', data.id, 'on tab', tabId);
@@ -660,14 +711,17 @@ async function handleWsExec(data, sock) {
     wsSend(sock, { type: 'error', id: data.id, error: 'Tab is paused by user (human takeover active)' });
     return;
   }
-  notifyTabHud(tabId, { phase: 'start', label: 'AI 正在执行脚本…' });
+  const showHud = data.hudSilent !== true;
+  const finishProbe = showHud && startHudProbe(sock, Number(tabId), data.hudWait);
+  if (showHud && !finishProbe) notifyTabHud(tabId, { phase: 'start', label: 'AI 正在执行脚本…' });
   // Use onCreated listener to reliably capture new tabs (avoids race condition with query-diff)
   const newTabIds = new Set();
   // 只认本标签页打开的新标签，避免并发请求互相截获对方的新标签
   const onCreated = (tab) => { if (tab.openerTabId === tabId) newTabIds.add(tab.id); };
   chrome.tabs.onCreated.addListener(onCreated);
+  let res;
   try {
-    const res = await executeJsInTab(tabId, data.code);
+    res = await executeJsInTab(tabId, data.code);
     // onCreated 在 executeScript 前后几毫秒内就会触发, 30ms 足够兜住 target=_blank 场景;
     // 原来固定等 200ms, 等于每次 execute_js 都白付这份延迟(实测约占单次调用 1/3)
     if (newTabIds.size === 0) await new Promise(r => setTimeout(r, 30));
@@ -684,10 +738,12 @@ async function handleWsExec(data, sock) {
       wsSend(sock, { type: 'error', id: data.id, error: res?.error || 'Unknown error', newTabs });
     }
   } catch (e) {
+    res = { error: e };
     wsSend(sock, { type: 'error', id: data.id, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } });
   } finally {
     chrome.tabs.onCreated.removeListener(onCreated);
-    notifyTabHud(tabId, { phase: 'end' });
+    if (finishProbe) finishProbe(res);
+    else if (showHud) notifyTabHud(tabId, { phase: 'end' });
   }
 }
 
@@ -754,6 +810,9 @@ async function connectWS() {
   };
   socket.onclose = () => {
     console.log('[TMWD-WS] Disconnected');
+    for (const waits of hudWaits.values()) {
+      for (const wait of waits) if (wait.sock === socket) endHudWait(wait);
+    }
     if (ws !== socket) return;
     connecting = false;
     ws = null;
@@ -794,6 +853,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   const numId = Number(tabId);
   extensionTabIds.delete(numId);
   pausedTabs.delete(numId);
+  for (const wait of hudWaits.get(numId) || []) endHudWait(wait, true);
   activeTabOps.delete(numId);
   removeBadgeTab(numId);
   sendTabsUpdate();

@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 import cdp_bridge.TMWebDriver as bridge
 
+HUD_WAIT = {"id": "a" * 32, "remainingMs": 1800, "intervalMs": 100}
+
 
 class Socket:
     address = "fixture"
@@ -82,6 +84,7 @@ class DriverTests(IsolatedTests):
             messages = [self.ws.outbox.get(timeout=1) for _ in calls]
             self.assertEqual(len({m["id"] for m in messages}), count)
             for m in reversed(messages):
+                self.assertEqual(set(m), {"id", "tabId", "code"})
                 self.assertEqual(m["tabId"], 1 + int(m["code"]) % 2)
                 self.ws.receive("ack", id=m["id"])
                 self.ws.receive("result", id=m["id"], result=m["code"])
@@ -89,6 +92,36 @@ class DriverTests(IsolatedTests):
                 self.assertEqual(call.result(3), {"data": str(i), "session_id": str(1 + i % 2)})
         self.assertTrue(self.ws.outbox.empty())
         self.assertEqual(self.driver.default_session_id, "1")
+        self.assert_idle()
+
+    def test_remote_wait_forwards_metadata_once_to_ws_without_changing_code(self):
+        with patch.object(bridge, "_is_listening", return_value=True):
+            remote = bridge.TMWebDriver()
+        forward = self.mock(remote, "_remote_cmd", side_effect=lambda cmd: json.loads(self.http("/link", **cmd)))
+        self.ws.on_send = lambda m: self.ws.receive("result", id=m["id"], result=False)
+        result = remote.execute_js("ready()", 2, "2", hud_wait=HUD_WAIT)
+        self.assertEqual(result, {"data": False, "session_id": "2"})
+        forward.assert_called_once()
+        msg = self.ws.outbox.get_nowait()
+        self.assertEqual(msg, {"id": msg["id"], "tabId": 2, "code": "ready()", "hudWait": HUD_WAIT})
+        self.assertTrue(self.ws.outbox.empty())
+        self.assert_idle()
+
+    def test_remote_silent_monitor_forwards_only_boolean_true_to_ws(self):
+        with patch.object(bridge, "_is_listening", return_value=True):
+            remote = bridge.TMWebDriver()
+        forward = self.mock(remote, "_remote_cmd", side_effect=lambda cmd: json.loads(self.http("/link", **cmd)))
+        self.ws.on_send = lambda m: self.ws.receive("result", id=m["id"], result=None)
+        for silent in (True, False, 1, "true"):
+            with self.subTest(silent=silent):
+                result = remote.execute_js("monitor()", 2, "2", hud_silent=silent)
+                self.assertEqual(result, {"data": None, "session_id": "2"})
+                self.assertIs(forward.call_args.args[0].get("hudSilent"), True if silent is True else None)
+                msg = self.ws.outbox.get_nowait()
+                if silent is True:
+                    self.assertIs(msg.pop("hudSilent"), True)
+                self.assertEqual(msg, {"id": msg["id"], "tabId": 2, "code": "monitor()"})
+        self.assertTrue(self.ws.outbox.empty())
         self.assert_idle()
 
     def test_wrong_connection_duplicate_and_late_frames_are_ignored(self):
@@ -202,17 +235,18 @@ class DriverTests(IsolatedTests):
 
     def test_http_poll_skips_timed_out_command_and_pairs_only_live_result(self):
         with ThreadPoolExecutor(1) as pool:
-            def poll(code):
-                call = pool.submit(self.driver.execute_js, code, 1, "h")
+            def poll(code, expected=None, **kwargs):
+                call = pool.submit(self.driver.execute_js, code, 1, "h", **kwargs)
                 msg = json.loads(self.http("/api/longpoll", sessionId="h", url=f"fixture:{code}"))
-                self.assertEqual(msg["code"], code)
+                self.assertEqual(msg, {"id": msg["id"], "code": code, **(expected or {})})
                 self.ws.receive("result", id=msg["id"], result="wrong transport")
                 self.http("/api/result", type="result", id=msg["id"], result=code)
                 self.assertEqual(call.result(2), {"data": code, "session_id": "h"})
                 self.http("/api/result", type="result", id=msg["id"], result="late")
             poll("first")
+            poll("monitor", {"hudSilent": True}, hud_silent=True)
             self.assertTrue(self.driver.execute_js("stale", 0.03, "h")["timed_out"])
-            poll("next")
+            poll("next", hud_wait=HUD_WAIT)
         self.assertEqual(self.driver.get_session_dict()["h"], "fixture:next")
         self.assert_idle()
 
@@ -328,6 +362,8 @@ class RemoteTests(IsolatedTests):
             self.driver.execute_js("test", 2, "9")
         self.post.assert_called_once()
         self.assertEqual(self.post.call_args.kwargs["json"]["sessionId"], "9")
+        self.assertNotIn("hudWait", self.post.call_args.kwargs["json"])
+        self.assertNotIn("hudSilent", self.post.call_args.kwargs["json"])
         self.assertFalse(self.driver.is_remote)
         self.assertEqual(self.driver.get_all_sessions(), [])
         self.ws.assert_called_once()

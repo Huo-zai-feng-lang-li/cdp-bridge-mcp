@@ -17,8 +17,8 @@ class ExecuteStub:
         self.responses = list(responses)
         self.calls = []
 
-    def execute_js(self, code, session_id=None, token=None):
-        self.calls.append((code, session_id, token))
+    def execute_js(self, code, session_id=None, token=None, **kwargs):
+        self.calls.append((code, session_id, token, kwargs))
         if not self.responses:
             raise AssertionError("unexpected execute_js call")
         response = self.responses.pop(0)
@@ -51,7 +51,7 @@ class ScanReliabilityTests(unittest.TestCase):
     def test_get_html_empty_page_does_not_divide_by_zero(self):
         driver = ExecuteStub({"data": []}, {"data": None})
         self.assertEqual("", simphtml.get_html(driver, cutlist=True, session_id="tab-1", token="tok"))
-        self.assertTrue(all(call[1:] == ("tab-1", "tok") for call in driver.calls))
+        self.assertTrue(all(call[1:] == ("tab-1", "tok", {}) for call in driver.calls))
 
     def test_get_html_rejects_list_response_without_data(self):
         with self.assertRaisesRegex(RuntimeError, "missing data"):
@@ -168,6 +168,7 @@ class ScanReliabilityTests(unittest.TestCase):
         self.assertEqual(["temporary notice"], result["transients"])
         self.assertTrue(all(call[1] == "tab-1" for call in driver.calls))
         self.assertEqual(3, len(driver.calls))
+        self.assertEqual([call[3] for call in driver.calls], [{"hud_silent": True}, {}, {"hud_silent": True}])
         match = re.search(r"_tm_[0-9a-f]{32}", driver.calls[0][0])
         self.assertIsNotNone(match)
         self.assertIn(match.group(0), driver.calls[2][0])
@@ -188,7 +189,7 @@ class ScanReliabilityTests(unittest.TestCase):
         self.assertNotIn("setInterval", driver.calls[0][0])
         fast = ExecuteStub({"data": False})
         result = simphtml.execute_js_rich("false", fast, no_monitor=True, cancel_event=event)
-        self.assertEqual([("false", None, None)], fast.calls)
+        self.assertEqual([("false", None, None, {})], fast.calls)
         self.assertNotIn("diff", result)
         self.assertNotIn("transients", result)
         event.wait.assert_called_once()
@@ -228,8 +229,8 @@ class ScanReliabilityTests(unittest.TestCase):
         cancel_event = threading.Event()
 
         class CancelAfterBaseline(ExecuteStub):
-            def execute_js(self, code, session_id=None, token=None):
-                response = super().execute_js(code, session_id, token)
+            def execute_js(self, code, session_id=None, token=None, **kwargs):
+                response = super().execute_js(code, session_id, token, **kwargs)
                 if len(self.calls) == 1:
                     cancel_event.set()
                 return response

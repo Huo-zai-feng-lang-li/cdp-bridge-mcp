@@ -1,3 +1,41 @@
+# 最新接续状态 (2027-01-01 22:57)
+
+- **本轮**：发布 v0.1.39。三处版本号同步（`pyproject.toml`、`manifest.json`、中英 README 徽章/当前版本/发布包描述），扩展包实测 199.2 KB（约 200 KB，README 描述仍准确）。发布前全量回归：扩展 268/268、Python 109 项全过，`git diff --check` 干净。并已重启桥接服务（新进程 2208，22:49:35，晚于代码 22:31:14）与用户手动重载扩展；前台真机验证一次默认 `browser_execute_js` 只出现 1 轮工作态（改前为 3 轮）。
+- **上一轮（22:40）**：修复上轮遗留的两项性能问题；详见下方历史条目。
+- **本轮需求与结果**：修复上轮遗留的两项性能问题。①`browser_execute_js` 默认路径一次调用原本触发 3 轮 HUD 反馈（前置监控→执行脚本→监控收尾各一对，共 6 条 start/end），现降为 1 对；②页面隐藏或人工暂停时，`.hud-spotlight` 自身的左右锁角伪元素动画未被 `.is-dormant` 覆盖，仍在跑，现已补全。
+- **实现**：
+  - `simphtml.py`：`_monitor_data(driver, script, route, *, silent=False)`；`execute_js_rich` 两处监控调用传 `silent=True`，用户脚本那一轮保持可见反馈。
+  - `TMWebDriver.py`：`execute_js(..., *, hud_wait=None, hud_silent=False)`；`_Pending.send` 增加 `hud_silent`，本地 WS 与远程 `/link` 均透传 `hudSilent`，HTTP 长轮询同 payload；接收侧严格 `is True` 判定。
+  - `background.js`：`handleWsExec` 中 `const showHud = data.hudSilent !== true`，静默时完全跳过 start/end（ACK、执行、暂停检查、结果、`newTabs`、30ms 窗口全保留）。
+  - `content.js:472`：`.is-dormant` 规则补 `.is-dormant::before`、`.is-dormant::after`。
+- **验证**：
+  - 离线全量：扩展 `tests/*.test.js` **268/268** 通过；Python 离线 **109 项**通过（截图落盘项仍受沙箱限制，按既有规则单独跑过）。
+  - 子代理分模块：test_scan 27、test_driver 29、test_server 51、background 66，合计 173 全过；content 80 全过；均先红后绿。
+  - 真机：新建后台测试页，100ms 采样一次默认 `browser_execute_js`，提示层只出现 1 轮“AI 正在执行脚本…”→“本次操作已结束”，无中间反复启停；测试页已关闭，用户 3 个原标签未动。
+- **本次改动文件**：`simphtml.py`、`TMWebDriver.py`、`background.js`、`content.js`、`test_scan.py`、`test_driver.py`、`test_server.py`、`background.test.js`、`content.test.js`。
+- **累计未提交**：连同上一轮共 13 个文件改动，仍未升版本号、未提交 Git。
+- **未修复（已评估，明确不改）**：①同一目标点击时 `avoidHud` 会读 `getBoundingClientRect`；源码确认无重叠时只读 1 次、0 次写样式，**不触发强制重排**；仅当目标与 HUD 重叠时才多读一次并写样式。收益不确定且会引入几何缓存失效风险，故不做。②普通操作期间标题仍 150ms 转一次，属观感取舍，未改。
+- **下一步**：需要发布时按项目规则同步三处版本号、全量回归后提交。
+---
+- **本轮需求与结果**：修复 AI 操控动画断续/慢半拍。根因有两处：①气泡与工作动画共用防闪烁，上一条 success 保留 700ms、结束静默 550ms，下一次短操作开始时 `is-working` 被压住；模拟 900ms 间隔 12 次操作仅 6 次动画及时响应。②`browser_wait` 每次轮询都走普通 `execute_js`，10 轮探测产生 20 条 HUD start/end，且每 500ms 探测都会续命 550–700ms 的工作动画。
+- **修复实现**：
+  - `content.js`：`working` 与 `outcome` 解耦，新操作开始即恢复工作态，同时清掉成功色；气泡文字仍保留原防抖。仅等待任务时后台带 `waitOnly:true`，标题保留静态 `[AI 操作中]`，边浪和宠物继续工作；普通操作重叠时恢复旋转。
+  - `server.py` / `TMWebDriver.py`：每次 `browser_wait(timeout>0)` 生成独立 32 位 hex ID，逐轮携带 `hudWait:{id,remainingMs,intervalMs}`；不改变原脚本、超时、间隔、重试、返回与路由；`timeout=0` 单探测不带。
+  - `background.js`：按 socket+tab+wait ID 合并同一等待为一次 `AI 正在等待页面…` start/end；每轮仍照常执行脚本、检查暂停；真值/空对象/语法错及时收尾，异常继续等待，守护计时器按剩余时间和探测间隔兜底；断连、关页、人工暂停清理，迟到回执不误减计数。
+- **验证**：
+  - 模拟时钟：900ms 间隔 12 次操作，旧版 6/12 及时响应，新版 12/12；350/740/900/1200/1450ms 五档全通过；旧版 254 项回归照常通过，新增后 265 项全过。
+  - 跨端串联：服务端真实构造 10 轮探测消息，页面收到 20 条旧版通知；新版 2 条（start/end），10 次脚本执行一次不少，标题写入 2 次，全部计时器收尾。
+  - 真机：新建后台空白测试页（`http://127.0.0.1:18766/blank`），6 轮 `browser_wait` 全程 `is-working=true`、文案“AI 正在等待页面…”、标题静态 `[AI 操作中] CDP Bridge Blank`；结束后提示隐藏、原标题恢复。真实填写成功后 250ms 发起读取，轨迹出现“已核对填写结果”文字仍在但 `working=true`，确认成功提示不再压住动画。测试页已关闭，用户原有标签未刷新、未改动。
+  - Python 108 项离线回归通过；项目原有截图落盘测试因沙箱拒绝写临时目录，按其规则在沙箱外单独补跑通过，残留空目录 `tmp722_2_ju` 已确认并删除。
+- **改动文件**：`content.js`、`background.js`、`server.py`、`TMWebDriver.py`、`tests/content.test.js`、`tests/background.test.js`、`tests/test_server.py`、`tests/test_driver.py`、`README.md`、`doc/README_EN.md`。
+- **生效状态**：扩展已重载，桥接服务已按项目规则重启（确认是本项目虚拟环境、旧进程已退出、新实例已由客户端拉起）。当前浏览器页面如需新 content script 需刷新。
+- **未覆盖**：未测真实 FPS/GPU 占用；未在用户真实业务页做长链路回归；未升版本、未提交 Git、未改 Python 其它工具。
+- **下一步**：如需发布，按项目规则同步三处版本号、跑 `git diff --check` 与全量回归后提交。
+---
+- 按用户要求改 `C:\Users\Administrator\.dsh\profiles\desktop\cordis.patch.yml`：`llm-deepseek` 增加 `reasoningEffort: max`；`llm-pi-ai` 的 pirten `reasoning: medium` → `max`。运行时模型注册表已热更新：`gpt-6.3-astra`、`Pirten-gpt-6.3-astra` 默认档均变为 Max；副作用（用户已确认接受）：deepseek-official 全部模型（含 deepseek-flash）及 `Pirten-gpt-6.2-sol` 默认也变 Max。未改本项目代码。
+
+---
+
 # 最新接续状态 (2027-01-01 21:18)
 
 - **本轮需求与结果**：按用户最新要求，默认宠物由小金龙改为抱「福」牌的小金牛（寓意牛气冲天、福气满满）；点击或 Enter 仍变身赤瞳獠牙的三爪长龙，喷火、震链、穿屏，飞完变回小金牛。对照预览：[金牛 → 长龙](ox-to-dragon.png)（同源 SVG 与飞行画布排版对照，非页面截图）。

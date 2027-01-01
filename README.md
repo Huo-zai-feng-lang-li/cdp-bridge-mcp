@@ -8,19 +8,19 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-Browser%20Bridge-green)](https://modelcontextprotocol.io/)
-[![Version](https://img.shields.io/badge/version-0.1.38-blue)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
+[![Version](https://img.shields.io/badge/version-0.1.39-blue)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 [![GitHub](https://img.shields.io/badge/GitHub-Huo--zai--feng--lang--li%2Fcdp--bridge--mcp-black)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 
 </div>
 
 <p align="center">连接 MCP 客户端与真实浏览器会话的桥接服务。通过 Chromium 扩展复用已打开的页面、登录态和渲染结果，让 AI 读取页面、操作控件、执行 JavaScript、截图与导航。</p>
 
-<p align="center">中文 | <a href="./doc/README_EN.md">English</a> · 当前版本：0.1.38</p>
+<p align="center">中文 | <a href="./doc/README_EN.md">English</a> · 当前版本：0.1.39</p>
 
 ## 为什么选择 CDP Bridge MCP
 
 - **复用登录态**：直接接管当前 Chrome / Chromium 中已打开、已登录的标签页，复用现有 Cookie、页面状态和前端渲染结果；不需要导出 Cookie、重新扫码或迁移账号。
-- **插件小巧，不捆绑浏览器**：v0.1.38 扩展发布包约 200 KB，加载到现有浏览器即可使用；不需要 Selenium / Playwright，也不用额外下载无头浏览器或开启远程调试端口。
+- **插件小巧，不捆绑浏览器**：v0.1.39 扩展发布包约 200 KB，加载到现有浏览器即可使用；不需要 Selenium / Playwright，也不用额外下载无头浏览器或开启远程调试端口。
 - **为模型省 Token**：`browser_scan` 输出精简后的 HTML 或纯文本；`browser_observe` 返回结构化控件（角色、名称、状态、边界与短引用）。常规读取、点击和填写依赖 DOM 语义，不依赖识图。
 - **一个桥接多个客户端并发使用**：多个 MCP 客户端可共用本地主桥，请求按 ID 隔离、可按标签页指定目标。本机实测（Chrome、两个测试页、24 路并发 × 3 轮）：72/72 结果正确，单轮中位延迟 78–119 ms；3,200 节点页面控件识别热态约 11–17 ms。
 - **本地闭环，默认安全**：桥接只在本机回环地址通信；非阻塞对话框默认取消，不会自动替用户确认。只连接你信任的 MCP 客户端即可。
@@ -87,7 +87,9 @@ codex mcp add cdp-bridge uvx cdp-bridge@latest
 - 原生操作的目标高亮会等到回执再淡出；失败、未确认或暂停时清除，回执丢失时约 20 秒后清除。
 - 人要接手时，点宠物下方的“暂停 AI”挂牌，或在扩展面板暂停当前标签页。暂停后宠物会闭眼打盹并冒出小 Zzz，挂牌变成琥珀色的“恢复 AI”。暂停阻止后续操作（包括对该标签的写入、关闭、导航和强制聚焦），不撤销已发出的输入；只读的 `browser_observe` 仍可用。由人点“恢复 AI”后，重新观察再继续。
 - 动作完成不等于业务完成。对保存、支付等操作，用 `browser_wait` 等待明确的页面结果。出现 `requires_observe: true` 或操作结果不明时，重新读取页面，不要自动重试提交。
-- 启用页面提醒时，正在操作的标签会在标签条标题前显示 `[AI 操作中]`，人工暂停显示 `[AI 暂停]`。提醒淡出后恢复原网页标题，网页自己改标题不会被旧快照覆盖；工具返回的标题已去掉内部前缀。扩展图标同时显示最近操作的标签数，动作结束后保留约 1.5 秒再收起。连续快速操作时，气泡文字约每 0.7 秒最多更新一次，短操作合并为“连续操作”，最后一次结束后约 0.55 秒显示最终结果，不再逐步闪烁；真正动作不等待。错误、未确认和人工暂停立即提示。关闭“操作边缘提醒”后不再加标题前缀，但已暂停页面仍保留恢复入口。
+- 启用页面提醒时，正在操作的标签会在标签条标题前显示 `[AI 操作中]`，人工暂停显示 `[AI 暂停]`。提醒淡出后恢复原网页标题，网页自己改标题不会被旧快照覆盖；工具返回的标题已去掉内部前缀。扩展图标同时显示最近操作的标签数，动作结束后保留约 1.5 秒再收起。关闭“操作边缘提醒”后不再加标题前缀，但已暂停页面仍保留恢复入口。
+- 新操作开始时，边缘波浪和宠物动画立即响应，不等上一条成功提示消失。连续操作时气泡文字约每 0.7 秒最多更新一次，最后一次结束后约 0.55–0.7 秒显示结果。错误、未确认和人工暂停仍优先提示。
+- 一次 `browser_wait` 的多次检查共用一条工作提醒，不随每次检查反复启停；只有等待任务时，标签标题保留静态的 `[AI 操作中]`。检查频率和超时不变；服务端和扩展都更新后生效。
 
 ## 注意事项
 

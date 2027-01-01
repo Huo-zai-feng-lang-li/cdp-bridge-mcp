@@ -616,6 +616,13 @@ async def browser_wait(condition_js: str, timeout: float = 10, interval: float =
         return _error_json(TimeoutError("Timed out waiting for a browser tab"), attempts=0, value=None)
     except Exception as exc:
         return _error_json(exc)
+
+    def hud_ms(seconds):
+        # Bound only the display timers, before scaling very large finite values.
+        return max(1, math.ceil(min(seconds, 2_147_483_647 / 1000) * 1000))
+
+    interval = max(interval, 0.1)
+    hud_wait = {"id": uuid4().hex, "intervalMs": hud_ms(interval)} if timeout > 0 else None
     deadline = time.monotonic() + (timeout or 0.2)
     script = _condition_script(condition_js)
     attempts = 0
@@ -628,7 +635,10 @@ async def browser_wait(condition_js: str, timeout: float = 10, interval: float =
         probe_timeout = max(min(remaining, 5), 0.001) if remaining > 0 else max(timeout or 0.2, 0.001)
         attempts += 1
         try:
-            probe = asyncio.to_thread(d.execute_js, script, timeout=probe_timeout, token=token, session_id=session_id)
+            kwargs = {"timeout": probe_timeout, "token": token, "session_id": session_id}
+            if hud_wait:
+                kwargs["hud_wait"] = {**hud_wait, "remainingMs": hud_ms(remaining)}
+            probe = asyncio.to_thread(d.execute_js, script, **kwargs)
             value, error = _driver_data(await asyncio.wait_for(probe, timeout=max(probe_timeout + 0.1, 0.2))), None
             # Unlike Python, JavaScript considers empty arrays and objects truthy.
             if (isinstance(value, (dict, list)) or value) and (timeout == 0 or time.monotonic() <= deadline):
@@ -642,7 +652,7 @@ async def browser_wait(condition_js: str, timeout: float = 10, interval: float =
         remaining = deadline - time.monotonic()
         if timeout == 0 or remaining <= 0:
             break
-        await asyncio.sleep(min(max(interval, 0.1), remaining))
+        await asyncio.sleep(min(interval, remaining))
     return json.dumps({"status": "timeout", "value": value, "error": error, "attempts": attempts,
                        "tab_id": session_id}, ensure_ascii=False, default=str)
 

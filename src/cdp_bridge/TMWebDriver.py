@@ -61,12 +61,16 @@ class _Pending:
         self.done = threading.Event()
         self.disconnected = False
 
-    def send(self, ctx, mid, code):
+    def send(self, ctx, mid, code, hud_wait=None, hud_silent=False):
         if time.monotonic() >= self.deadline:
             return
         payload = {"id": mid, "code": code}
+        if hud_silent is True:
+            payload["hudSilent"] = True
         if self.http_queue is None:
             payload["tabId"] = int(self.session.id)
+            if hud_wait is not None:
+                payload["hudWait"] = hud_wait
             self.client.send_message(json.dumps(payload))
         else:
             self.http_queue[mid] = json.dumps(payload)
@@ -301,7 +305,8 @@ class TMWebDriver:
                 code = data.get('code')
                 timeout = float(data.get('timeout', 10.0))
                 try:
-                    result = self.execute_js(code, timeout=timeout, session_id=session_id, token=token)
+                    result = self.execute_js(code, timeout=timeout, session_id=session_id, token=token,
+                                             hud_wait=data.get("hudWait"), hud_silent=data.get("hudSilent") is True)
                     return json.dumps({'r': result}, ensure_ascii=False)
                 except Exception as e:
                     return json.dumps({'r': {'error': str(e)}}, ensure_ascii=False)
@@ -422,7 +427,7 @@ class TMWebDriver:
             raise ValueError(f"Unsupported session type: {session.type}")
         return session
 
-    def execute_js(self, code, timeout=15, session_id=None, token=None) -> Any:
+    def execute_js(self, code, timeout=15, session_id=None, token=None, *, hud_wait=None, hud_silent=False) -> Any:
         ctx = self.get_context(token)
         if not 0 < timeout <= threading.TIMEOUT_MAX:
             raise ValueError("timeout must be positive and within the supported wait range")
@@ -430,6 +435,10 @@ class TMWebDriver:
             target = ctx.default_session_id if session_id is None else session_id
             cmd = {"cmd": "execute_js", "sessionId": target, "code": code, "timeout": str(timeout)}
             if token: cmd["token"] = token
+            if hud_wait is not None:
+                cmd["hudWait"] = hud_wait
+            if hud_silent is True:
+                cmd["hudSilent"] = True
             response = self._remote_cmd(cmd)["r"]
             if "error" in response: raise Exception(response["error"])
             return response
@@ -440,7 +449,7 @@ class TMWebDriver:
             with ctx._changed:
                 session = self._select_session(ctx, session_id, deadline)
                 pending = ctx._pending[mid] = _Pending(session, deadline)
-                pending.send(ctx, mid, code)
+                pending.send(ctx, mid, code, hud_wait, hud_silent)
 
             pending.done.wait(deadline - time.monotonic())
             with ctx._lock:

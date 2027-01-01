@@ -8,19 +8,19 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-Browser%20Bridge-green)](https://modelcontextprotocol.io/)
-[![Version](https://img.shields.io/badge/version-0.1.38-blue)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
+[![Version](https://img.shields.io/badge/version-0.1.39-blue)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 [![GitHub](https://img.shields.io/badge/GitHub-Huo--zai--feng--lang--li%2Fcdp--bridge--mcp-black)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 
 </div>
 
 <p align="center">A bridge service between MCP clients and real browser sessions. Through a Chromium extension it reuses already-open pages, login state and rendered results, so AI clients can read pages, operate controls, execute JavaScript, take screenshots and navigate.</p>
 
-<p align="center"><a href="../README.md">中文</a> | English · Current version: 0.1.38</p>
+<p align="center"><a href="../README.md">中文</a> | English · Current version: 0.1.39</p>
 
 ## Why CDP Bridge MCP
 
 - **Reuse your logged-in session**: drive tabs that are already open and signed in inside your current Chrome / Chromium browser, reusing existing cookies, page state and rendered results. No cookie export, re-login or account migration.
-- **Small extension, no bundled browser**: the v0.1.38 extension package is about 200 KB and runs in the browser you already use. No Selenium / Playwright, no extra headless browser download and no remote-debugging port.
+- **Small extension, no bundled browser**: the v0.1.39 extension package is about 200 KB and runs in the browser you already use. No Selenium / Playwright, no extra headless browser download and no remote-debugging port.
 - **Fewer tokens for models**: `browser_scan` returns simplified HTML or plain text; `browser_observe` returns structured controls (role, name, state, bounds and short-lived refs). Everyday reading, clicking and filling use DOM semantics instead of image recognition.
 - **One bridge, multiple concurrent clients**: several MCP clients can share the local master bridge, with requests isolated by ID and scoped to tabs. Local benchmark (Chrome, two test tabs, 24 concurrent requests × 3 rounds): 72/72 correct, per-round median latency 78–119 ms; hot control discovery on a 3,200-node page took about 11–17 ms.
 - **Local and safe by default**: the bridge communicates over loopback only; browser dialogs are non-blocking and cancel by default instead of confirming on your behalf. Connect only MCP clients you trust.
@@ -87,7 +87,9 @@ Use `browser_observe` refs with `browser_act`. Pass `tab_id` / `switch_tab_id` e
 - Native input keeps the target highlighted until the action reports back; the highlight clears on failure, unverified result or pause, or after about 20 seconds if no reply arrives.
 - Before taking over, click the “暂停 AI” (Pause AI) tag below the pet or pause the current tab from the extension popup. The pet closes its eyes and naps with a small Zzz, and the tag becomes an amber “恢复 AI” (Resume AI) button. Pause blocks subsequent writes, closing, navigation and forced focus for that tab; it cannot undo input already dispatched. Read-only `browser_observe` remains available. Click “恢复 AI” manually and observe again.
 - Action completion is not business confirmation. Use `browser_wait` for an explicit outcome after saving or submitting. On `requires_observe: true` or an unknown outcome, recheck the page rather than replaying a submission.
-- While reminders are enabled, an operated tab title gains `[AI 操作中]`, and a manually paused tab gains `[AI 暂停]`. The original title is restored after the reminder fades; newer titles written by the page are preserved. Tool results strip this internal prefix. The extension icon shows recently active tabs and keeps that number for about 1.5 seconds after an action ends. Rapid operations are coalesced into stable bubble text (at most one text change about every 0.7 seconds; a final result about 0.55 seconds after the last action). Real actions are not delayed; errors, unverified results and manual pauses are shown immediately. Turning reminders off removes title prefixes but keeps the recovery control on paused pages.
+- While reminders are enabled, an operated tab title gains `[AI 操作中]`, and a manually paused tab gains `[AI 暂停]`. The original title is restored after the reminder fades; newer titles written by the page are preserved. Tool results strip this internal prefix. The extension icon shows recently active tabs and keeps that number for about 1.5 seconds after an action ends. Turning reminders off removes title prefixes but keeps the recovery control on paused pages.
+- Edge waves and pet motion respond when a new action starts, even while the previous success message is still visible. During rapid actions the bubble changes at most about once every 0.7 seconds and shows the result about 0.55–0.7 seconds after the last action. Errors, unverified results and manual pauses still take priority.
+- Repeated checks in one `browser_wait` share a single activity indicator. The tab title keeps a static `[AI 操作中]` prefix while only waits are running. Polling intervals and timeouts are unchanged. This requires both the updated server and extension.
 
 ## Notes
 

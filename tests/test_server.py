@@ -220,6 +220,37 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["status"], status)
                 self.assertEqual(result["attempts"], 1)
                 self.assertEqual(result["tab_id"], "22")
+                self.assertNotIn("hud_wait", self.driver.execute_js.call_args.kwargs)
+
+    async def test_wait_hud_tracks_actual_budget_across_probes(self):
+        now = [0.0]
+        delays = []
+        async def sleep(delay):
+            delays.append(delay)
+            now[0] += delay + 0.125  # Include scheduling lag, not just the requested sleep.
+
+        self.driver.execute_js.side_effect = [{"data": False}, {"data": True}]
+        clock = SimpleNamespace(monotonic=lambda: now[0])
+        with patch.object(server, "time", clock), patch.object(server.asyncio, "sleep", sleep):
+            result = await self.call_tool(server.browser_wait, "ready()", timeout=6.0005, interval=0.01)
+        self.assertEqual(result, {"status": "success", "value": True, "attempts": 2, "tab_id": "22"})
+        self.assertEqual(delays, [0.1])
+        first, second = self.driver.execute_js.call_args_list
+        wait_id = first.kwargs["hud_wait"]["id"]
+        self.assertRegex(wait_id, r"^[0-9a-f]{32}$")
+        for call, remaining in ((first, 6001), (second, 5776)):
+            self.assertEqual(call.args, ("ready()",))
+            self.assertEqual(call.kwargs["timeout"], 5)
+            self.assertEqual(call.kwargs["hud_wait"], {"id": wait_id, "remainingMs": remaining, "intervalMs": 100})
+
+    async def test_wait_hud_bounds_and_id_are_per_wait(self):
+        with patch.object(server.asyncio, "sleep", side_effect=AssertionError("unexpected retry")):
+            await self.call_tool(server.browser_wait, "ready()", timeout=1e308, interval=1e308)
+        await self.call_tool(server.browser_wait, "ready()", timeout=1e-12, interval=0.1235)
+        huge, tiny = (c.kwargs["hud_wait"] for c in self.driver.execute_js.call_args_list)
+        self.assertNotEqual(huge["id"], tiny["id"])
+        self.assertEqual((huge["remainingMs"], huge["intervalMs"]), (2147483647, 2147483647))
+        self.assertEqual((tiny["remainingMs"], tiny["intervalMs"]), (1, 124))
 
     async def test_wait_cannot_switch_tabs_or_start_a_late_probe(self):
         def check(*args, **kwargs):
@@ -362,6 +393,21 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         await loop.shutdown_default_executor()
         self.driver.execute_js.assert_not_called()
 
+    async def test_execute_js_only_silences_monitors_and_keeps_new_tabs(self):
+        tabs = [{"id": 33, "url": "https://new.test/"}]
+        self.driver.execute_js.side_effect = [
+            {"data": "before"}, {"data": 1, "newTabs": tabs}, {"data": {"transients": ["opened"]}},
+        ]
+        result = await self.call_tool(server.browser_execute_js, "openTab()")
+        before, script, stop = self.driver.execute_js.call_args_list
+        self.assertIs(before.kwargs["hud_silent"], True)
+        self.assertEqual(script.args[0], "openTab()")
+        self.assertNotIn("hud_silent", script.kwargs)
+        self.assertIs(stop.kwargs["hud_silent"], True)
+        self.assertIn('"texts"', stop.args[0])
+        self.assertEqual(result, {"status": "success", "js_return": 1, "tab_id": "22",
+                                  "newTabs": tabs, "transients": ["opened"]})
+
     async def test_cancel_during_baseline_never_dispatches_user_script(self):
         loop = asyncio.get_running_loop()
         started = asyncio.Event()
@@ -386,6 +432,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, len(calls))
         self.assertNotIn("userAction()", calls)
         self.assertIn("discard", calls[-1])
+        self.assertTrue(all(c.kwargs.get("hud_silent") is True for c in self.driver.execute_js.call_args_list))
 
     async def test_wait_single_probe_budget_and_js_literals_match_driver_protocol(self):
         def probe(script, **kwargs):

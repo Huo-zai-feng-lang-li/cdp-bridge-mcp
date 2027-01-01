@@ -39,6 +39,7 @@
   let pausePending = false;
   let pauseError = '';
   let activeOps = 0;
+  let waitOnly = false;
   let activityVersion = 0;
   let activity = '';
   let outcome = '';
@@ -147,7 +148,7 @@
     }
 
     function render(visible) {
-      const spin = visible && !isPaused && activeOps > 0 && !reducedMotion?.matches;
+      const spin = visible && !isPaused && activeOps > 0 && !waitOnly && !reducedMotion?.matches;
       if (!spin) {
         clearTimeout(timer);
         timer = null;
@@ -468,7 +469,7 @@
       line-height: 1.45;
     }
     ${pets.css}
-    .is-dormant, .is-dormant *, .is-dormant *::before, .is-dormant *::after { animation: none !important; transition: none !important; }
+    .is-dormant, .is-dormant *, .is-dormant *::before, .is-dormant *::after, .is-dormant::before, .is-dormant::after { animation: none !important; transition: none !important; }
     .hud-pill.is-visible .hud-pet .hud-dot :is(.pet-ground, .pet-chain, .pet-hearts, .pet-hearts *, .pet-zzz, .pet-zzz *) { pointer-events: none; }
     .hud-pill.is-working .pet-brows { opacity: 1; }
     .hud-pill.is-paused .pet-eyes-open { opacity: 0; }
@@ -1009,8 +1010,10 @@
       return;
     }
     if (!ensureHud()) return;
-    const result = pauseError ? 'error' : (isPaused || pausePending) ? '' : outcome;
-    const working = !isPaused && !result && (activeOps > 0 || displayTimer !== null);
+    // A held success label must not mask new work.
+    const working = !isPaused && !pausePending && !pauseError && !needsAttention(outcome)
+      && (activeOps > 0 || displayTimer !== null);
+    const result = pauseError ? 'error' : (isPaused || pausePending || working) ? '' : outcome;
     for (const el of [frameEl, pillEl]) {
       el.classList.toggle('is-visible', true);
       el.classList.toggle('is-paused', isPaused);
@@ -1096,10 +1099,12 @@
     renderHud();
   }
 
-  function restorePending(count, observedVersion) {
+  function restorePending(data, observedVersion) {
     // A live start/end received during the initial query is newer than its snapshot.
+    const count = data.activeCount;
     if (observedVersion !== activityVersion || !Number.isSafeInteger(count) || count < 1) return;
     activeOps = count;
+    waitOnly = data.waitOnly === true;
     resetActivity();
   }
 
@@ -1120,7 +1125,7 @@
       if (!response?.ok || typeof paused !== 'boolean' || (writing && paused !== next)) {
         throw new Error('Unconfirmed pause state');
       }
-      if (!writing) restorePending(response.data.activeCount, observedVersion);
+      if (!writing) restorePending(response.data, observedVersion);
       applyPause(paused);
     } catch (_) {
       if (version !== pauseVersion) return;
@@ -1169,6 +1174,7 @@
     // A new document can receive an end without its start. Prefer the tab's authoritative count.
     activeOps = Number.isSafeInteger(msg.activeCount) && msg.activeCount >= 0
       ? msg.activeCount : Math.max(0, activeOps + (starting ? 1 : -1));
+    waitOnly = activeOps > 0 && msg.waitOnly === true;
     if (isPaused) return resetActivity();
     clearHideTimer();
     clearTimeout(displayTimer);
@@ -1251,6 +1257,7 @@
     if (!event.isTrusted || !event.persisted) return;
     // The frozen document may have missed end / takeover notifications in the back-forward cache.
     activeOps = 0;
+    waitOnly = false;
     resetActivity();
     pausePending = false;
     hideSpotlight();

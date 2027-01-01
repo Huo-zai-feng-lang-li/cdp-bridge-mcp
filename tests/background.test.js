@@ -805,6 +805,213 @@ test('patrol rechecks pause after async tab queries and ignores query failures',
   }
 });
 
+const waitMeta = { id: 'a'.repeat(32), remainingMs: 15000, intervalMs: 500 };
+
+async function waitHarness(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const h = pageHarness();
+  h.context.Date = Date;
+  const hud = [];
+  h.chrome.tabs.sendMessage = async (tabId, msg) => {
+    if (msg.phase) hud.push({ tabId, ...msg });
+  };
+  await new Promise(setImmediate);
+  const socket = h.sockets[0];
+  socket.readyState = 1;
+  await socket.onopen();
+  socket.sent.length = 0;
+  let seq = 0;
+  async function send(code, fields, tabId = 2, sock = socket) {
+    const id = String(++seq);
+    const pending = sock.onmessage({ data: JSON.stringify({ id, code, tabId, ...fields }) });
+    await new Promise(setImmediate);
+    t.mock.timers.tick(30); // Let the original new-tab capture window elapse.
+    await pending;
+    return sock.sent.map(s => JSON.parse(s)).find(m => m.id === id && m.type !== 'ack');
+  }
+  const exec = (code, hudWait, tabId, sock) => send(code, { hudWait }, tabId, sock);
+  const snapshot = async () => ({ ...(await h.context.handleExtMessage({ cmd: 'hud_pause_get' }, { tab: { id: 2 } })).data });
+  return { ...h, socket, hud, exec, send, snapshot };
+}
+
+test('hudSilent monitors execute and reply but leave one HUD pair for the user script', async t => {
+  const h = await waitHarness(t);
+  for (const [i, fields] of [{ hudSilent: true }, {}, { hudSilent: true }].entries()) {
+    const id = String(i + 1);
+    const reply = await h.send('++count', fields);
+    assert.deepEqual(JSON.parse(h.socket.sent.at(-2)), { id, type: 'ack' });
+    assert.deepEqual(reply, { id, type: 'result', result: i + 1, newTabs: [] });
+    assert.equal(h.hud.length, i === 0 ? 0 : 2);
+  }
+  assert.equal(h.socket.sent.length, 6);
+  assert.equal(h.calls.timers.filter(ms => ms === 30).length, 3);
+  assert.deepEqual(h.hud.map(m => [m.phase, m.label, m.activeCount]), [
+    ['start', 'AI 正在执行脚本…', 1], ['end', undefined, 0]
+  ]);
+});
+
+test('hudSilent skips wait bookkeeping and errors still respect human takeover', async t => {
+  const h = await waitHarness(t);
+  const error = await h.send('throw new TypeError("oops")', { hudSilent: true, hudWait: waitMeta });
+  assert.equal(error.error.name, 'TypeError');
+  assert.deepEqual(await h.snapshot(), { paused: false, activeCount: 0 });
+  await h.context.handleExtMessage({ cmd: 'hud_pause_set', paused: true }, { tab: { id: 2 } });
+  const denied = await h.send('++count', { hudSilent: true });
+  assert.deepEqual(JSON.parse(h.socket.sent.at(-2)), { id: denied.id, type: 'ack' });
+  assert.match(denied.error, /paused by user/i);
+  assert.equal(h.readCount(), 0);
+  assert.deepEqual(h.hud, []);
+});
+
+test('hudSilent only suppresses HUD events for boolean true', async t => {
+  const h = await waitHarness(t);
+  for (const hudSilent of [false, null, 1, 'true', [], {}]) {
+    assert.equal((await h.send('42', { hudSilent })).result, 42);
+    assert.deepEqual(h.hud.splice(0).map(m => m.phase), ['start', 'end']);
+  }
+});
+
+test('wait HUD leaves ordinary JS and invalid metadata on the original path', async t => {
+  const h = await waitHarness(t);
+  const invalid = [undefined, null, {}, ...[
+    { id: 'A'.repeat(32) }, { id: [waitMeta.id] }, { id: 'a' }, { remainingMs: 0 },
+    { remainingMs: '800' }, { intervalMs: -1 }, { intervalMs: 2.5 }, { intervalMs: 2 ** 31 }
+  ].map(fields => ({ ...waitMeta, ...fields }))];
+  for (const meta of invalid) {
+    assert.equal((await h.exec('++count && false', meta)).result, false);
+    assert.deepEqual(h.hud.splice(0).map(m => [m.phase, m.label, m.activeCount]), [
+      ['start', 'AI 正在执行脚本…', 1], ['end', undefined, 0]
+    ]);
+  }
+  assert.equal(h.readCount(), invalid.length);
+});
+
+test('wait HUD groups probes, not script text, preserving all executions, ACKs and results', async t => {
+  const h = await waitHarness(t);
+  const code = '++count === 10 ? [] : false';
+  for (let n = 1; n <= 10; n++) {
+    const id = String(n);
+    const result = await h.exec(code, { ...waitMeta, remainingMs: 15000 - (n - 1) * 530 });
+    assert.deepEqual(JSON.parse(h.socket.sent.at(-2)), { id, type: 'ack' });
+    assert.deepEqual(result, { id, type: 'result', result: n === 10 ? [] : false, newTabs: [] });
+    assert.equal(h.hud.length, n === 10 ? 2 : 1);
+    t.mock.timers.tick(500);
+  }
+  assert.deepEqual(h.hud.map(m => [m.phase, m.label, m.activeCount]), [
+    ['start', 'AI 正在等待页面…', 1], ['end', undefined, 0]
+  ]);
+  assert.equal(h.readCount(), 10);
+  assert.equal(h.socket.sent.length, 20);
+  assert.equal(h.calls.timers.filter(ms => ms === 30).length, 10);
+});
+
+test('wait HUD retries transient failures but finishes on an object or a syntax error', async t => {
+  const h = await waitHarness(t);
+  assert.equal((await h.exec('throw new TypeError("oops")', waitMeta)).error.name, 'TypeError');
+  assert.equal(h.hud.length, 1);
+  assert.deepEqual((await h.exec('({})', waitMeta)).result, {});
+  const second = { ...waitMeta, id: 'b'.repeat(32) };
+  assert.equal((await h.exec('(', second)).error.name, 'SyntaxError');
+  t.mock.timers.tick(20000);
+  assert.deepEqual(h.hud.map(m => m.activeCount), [1, 0, 1, 0]);
+});
+
+test('wait HUD marks only pure waits in both notifications and replacement document snapshots', async t => {
+  const h = await waitHarness(t);
+  await h.exec('false', waitMeta);
+  assert.deepEqual(await h.snapshot(), { paused: false, activeCount: 1, waitOnly: true });
+  const normal = h.exec('false');
+  assert.deepEqual(await h.snapshot(), { paused: false, activeCount: 2 });
+  await normal;
+  await h.exec('true', waitMeta);
+  assert.deepEqual(await h.snapshot(), { paused: false, activeCount: 0 });
+  assert.deepEqual(h.hud.map(m => [m.activeCount, 'waitOnly' in m ? m.waitOnly : '-']), [
+    [1, true], [2, '-'], [1, true], [0, '-']
+  ]);
+});
+
+test('wait HUD expires by its original deadline or a missing next probe, without ending another operation', async t => {
+  const h = await waitHarness(t);
+  await h.exec('false', { ...waitMeta, remainingMs: 800 });
+  t.mock.timers.tick(500);
+  await h.exec('false', waitMeta); // A refresh cannot extend the original deadline.
+  h.context.notifyTabHud(2, { phase: 'start' });
+  t.mock.timers.tick(239);
+  assert.equal(h.hud.length, 2);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await h.snapshot(), { paused: false, activeCount: 1 });
+  await h.exec('false', { ...waitMeta, intervalMs: 7000 });
+  t.mock.timers.tick(7000);
+  assert.equal(h.hud.length, 4);
+  t.mock.timers.tick(1500);
+  assert.deepEqual(h.hud.map(m => m.activeCount), [1, 2, 1, 2, 1]);
+  t.mock.timers.tick(20000);
+  assert.equal(h.hud.length, 5);
+  h.context.notifyTabHud(2, { phase: 'end' });
+});
+
+test('wait HUD protects a slow probe through its 5s budget and ignores stale completions', async t => {
+  const h = await waitHarness(t);
+  const late = h.exec('true', waitMeta);
+  t.mock.timers.tick(5100);
+  assert.equal((await late).result, true);
+  t.mock.timers.tick(400);
+  assert.equal(h.hud.length, 1);
+  const stale = h.exec('true', waitMeta);
+  const latest = h.exec('false', waitMeta);
+  await Promise.all([stale, latest]);
+  assert.equal(h.hud.length, 1);
+  await h.exec('true', waitMeta);
+  assert.deepEqual(h.hud.map(m => m.activeCount), [1, 0]);
+  const abandoned = h.exec('true', waitMeta);
+  t.mock.timers.tick(7000);
+  assert.deepEqual(h.hud.map(m => m.activeCount), [1, 0, 1, 0]);
+  await abandoned;
+  assert.equal(h.hud.length, 4);
+});
+
+test('wait HUD separates sockets, tabs and IDs and drops closed tabs without stale notifications', async t => {
+  const h = await waitHarness(t);
+  await h.exec('false', waitMeta);
+  await h.exec('false', { ...waitMeta, id: 'b'.repeat(32) });
+  await h.exec('false', waitMeta, 1);
+  h.socket.readyState = 3;
+  await h.context.connectWS();
+  const next = h.sockets[1];
+  next.readyState = 1;
+  await h.exec('false', waitMeta, 2, next);
+  assert.deepEqual(await h.snapshot(), { paused: false, activeCount: 3, waitOnly: true });
+  h.socket.close();
+  assert.deepEqual(await h.snapshot(), { paused: false, activeCount: 1, waitOnly: true });
+  assert.deepEqual(h.hud.filter(m => m.tabId === 1).map(m => m.activeCount), [1, 0]);
+  const pending = h.exec('true', waitMeta, 2, next);
+  h.chrome.tabs.onRemoved.listener(2);
+  next.close();
+  await pending;
+  assert.deepEqual(await h.snapshot(), { paused: false, activeCount: 0 });
+  t.mock.timers.tick(20000);
+  assert.deepEqual(h.hud.filter(m => m.tabId === 2).map(m => m.activeCount), [1, 2, 3, 2, 1]);
+});
+
+test('wait HUD closes on takeover, blocks every paused probe and resumes without double decrement', async t => {
+  const h = await waitHarness(t);
+  const pause = paused => h.context.handleExtMessage({ cmd: 'hud_pause_set', paused }, { tab: { id: 2 } });
+  const stale = h.exec('++count', waitMeta);
+  await pause(true);
+  const paused = await h.snapshot();
+  const blocked = h.exec('++count', waitMeta);
+  await pause(false);
+  const resumed = h.exec('++count && false', waitMeta);
+  const [, denied] = await Promise.all([stale, blocked, resumed]);
+  assert.deepEqual(paused, { paused: true, activeCount: 0 });
+  assert.match(denied.error, /paused by user/i);
+  assert.deepEqual(await h.snapshot(), { paused: false, activeCount: 1, waitOnly: true });
+  await h.exec('++count', waitMeta);
+  assert.equal(h.readCount(), 3);
+  t.mock.timers.tick(20000);
+  assert.deepEqual(h.hud.map(m => m.activeCount), [1, 0, 1, 0]);
+});
+
 test('a newly loaded HUD can recover only its own in-flight count without replaying actions', async () => {
   const h = harness();
   const snapshot = async id => (await h.context.handleExtMessage({ cmd: 'hud_pause_get' }, { tab: { id } })).data;

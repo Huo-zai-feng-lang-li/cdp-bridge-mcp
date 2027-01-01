@@ -972,9 +972,9 @@ def _execute_once(script, driver, target_tab_id, route):
     return rr
 
 
-def _monitor_data(driver, script, route):
+def _monitor_data(driver, script, route, *, silent=False):
     try:
-        return _page_data(driver.execute_js(script, **route))
+        return _page_data(driver.execute_js(script, hud_silent=silent, **route))
     except Exception as exc:
         print(f"[simphtml] DOM monitor failed: {type(exc).__name__}", file=sys.stderr)
         return None
@@ -1020,7 +1020,7 @@ def execute_js_rich(script, driver, no_monitor=False, session_id=None, token=Non
     key = f"_tm_{uuid.uuid4().hex}"
     mode = "discard"
     try:
-        before = _monitor_data(driver, _monitor_script(key), route)
+        before = _monitor_data(driver, _monitor_script(key), route, silent=True)
         if cancel.is_set():
             return cancelled
         result = _execute_once(script, driver, target_tab_id, route)
@@ -1032,6 +1032,6 @@ def execute_js_rich(script, driver, no_monitor=False, session_id=None, token=Non
         mode = "texts" if result.get("newTabs") else "diff"
     finally:
         stop = f'return window[{json.dumps(key)}]?.({json.dumps(mode)}) ?? null;'
-        report = _monitor_data(driver, stop, route)
+        report = _monitor_data(driver, stop, route, silent=True)
     _add_changes(result, before, report)
     return result

@@ -284,6 +284,7 @@ test('HUD pet feedback and focus brackets do not move the hit targets', () => {
   assert.doesNotMatch(rule('.hud-spotlight'), /transform|animation/);
   assert.match(rule('.hud-spotlight.is-visible::after'), /animation: var\(--lock\)/);
   assert.match(rule('.hud-spotlight.is-alt'), /--lock: cdpRelock/);
+  assert.match(rule('.is-dormant::before, .is-dormant::after'), /animation: none !important/);
   assert.match(css, /prefers-reduced-motion: reduce[^}]*::before[^}]*::after[^}]*animation: none/);
   const working = () => ['frame', 'pill'].map(name => p.part(name).classList.contains('is-working'));
   assert.deepEqual(['frame', 'pill'].map(name => p.part(name).classList.contains('is-visible')), [true, true]);
@@ -941,15 +942,58 @@ test('reduced motion is honored on first paint and when changed during an operat
   assert.equal(p.timers.size, 0);
 });
 
-test('a burst of operations writes the marker just once until the final HUD result fades', () => {
-  const p = page();
-  p.init({});
+function recordTitles(p) {
   const titles = [];
   let title = p.document.title;
   Object.defineProperty(p.document, 'title', {
     get: () => title,
     set(value) { title = value; titles.push(value); },
   });
+  return titles;
+}
+
+test('wait-only work keeps the HUD busy but writes the title only on show and fade', () => {
+  const p = page();
+  p.init({});
+  const titles = recordTitles(p);
+  p.sendHud({ phase: 'start', activeCount: 1, waitOnly: true });
+  p.advance(5000);
+  assert.ok(p.part('frame').classList.contains('is-working'));
+  assert.ok(p.part('pill').classList.contains('is-working'));
+  p.sendHud({ phase: 'end', activeCount: 0 });
+  p.flushTimers();
+  assert.deepEqual(titles, ['[AI 操作中] Fixture', 'Fixture']);
+});
+
+test('restored wait-only work rotates the title only while a regular operation overlaps', async () => {
+  const restore = () => ({ ok: true, data: { paused: false, activeCount: 1, waitOnly: true } });
+  const p = page(content, restore);
+  p.init({});
+  await tick();
+  p.advance(900);
+  assert.equal(p.document.title, '[AI 操作中] Fixture');
+  assert.ok(p.part('frame').classList.contains('is-working'));
+  p.sendHud({ phase: 'start', activeCount: 2 });
+  p.advance(150);
+  assert.equal(p.document.title, '[⠋ AI 操作中] Fixture');
+  p.sendHud({ phase: 'end', activeCount: 1, waitOnly: true, outcome: 'success' });
+  assert.equal(p.document.title, '[AI 操作中] Fixture');
+  p.advance(900);
+  assert.equal(p.timers.size, 0);
+  assert.ok(p.part('pill').classList.contains('is-working'));
+
+  const newer = page(content, restore);
+  newer.init({});
+  newer.sendHud({ phase: 'start', activeCount: 2 });
+  await tick();
+  newer.advance(150);
+  assert.equal(newer.document.title, '[⠋ AI 操作中] Fixture');
+});
+
+test('a burst of operations writes the marker just once until the final HUD result fades', () => {
+  const p = page();
+  p.init({});
+  const titles = recordTitles(p);
   for (const outcome of ['success', 'error', 'unverified', 'success']) {
     p.sendHud({ phase: 'start', activeCount: 1 });
     p.sendHud({ phase: 'end', activeCount: 0, outcome });
@@ -999,6 +1043,40 @@ test('24 quick operations keep one continuous label and one preview, then show t
   assert.ok(!p.part('pill').classList.contains('is-visible'));
 });
 
+test('short clicks and reads 900 ms apart resume work while the previous success label is held', () => {
+  const p = page();
+  p.init({});
+  function check(label, working, outcome = '') {
+    assert.equal(p.part('label').textContent, label);
+    for (const part of ['frame', 'pill']) {
+      assert.equal(p.part(part).classList.contains('is-working'), working, part);
+      assert.equal(p.part(part).getAttribute('data-outcome'), outcome, part);
+    }
+  }
+  p.sendHud({ phase: 'start', label: '点击 1' });
+  check('点击 1', true);
+  p.advance(20);
+  p.sendHud({ phase: 'end', outcome: 'success', label: '已发送点击 1' });
+  p.advance(900 - 20);
+  check('已发送点击 1', false, 'success');
+  for (const [label, receipt] of [
+    ['点击 2', { outcome: 'success', label: '已发送点击 2' }],
+    ['读取页面', { label: '读取结束' }],
+  ]) {
+    const held = p.part('label').textContent;
+    p.sendHud({ phase: 'start', label });
+    check(held, true);
+    p.advance(20);
+    p.sendHud({ phase: 'end', ...receipt });
+    check(held, true);
+    p.advance(549);
+    check(held, true);
+    p.advance(1);
+    check(receipt.label, false, receipt.outcome);
+    p.advance(900 - 20 - 550);
+  }
+});
+
 test('a trailing read keeps the last action result; takeover discards the pending display', () => {
   const p = page();
   p.init({});
@@ -1035,6 +1113,8 @@ test('alerts break through a queued success and survive subsequent fast reads', 
       p.advance(100);
       p.sendHud({ phase: 'start' });
       assert.equal(p.part('label').textContent, '检查页面');
+      assert.equal(p.part('pill')['data-outcome'], outcome);
+      assert.ok(!p.part('frame').classList.contains('is-working'));
       p.sendHud({ phase: 'end' });
     }
     p.advance(4999);
@@ -1164,6 +1244,7 @@ test('trusted pause waits for confirmation and keeps the HUD until trusted resum
   assert.deepEqual(p.runtimeSent.slice(1), [{ cmd: 'hud_pause_set', paused: true }]);
   assert.equal(btn['aria-disabled'], 'true');
   assert.ok(!frame.classList.contains('is-paused'));
+  assert.ok(!frame.classList.contains('is-working'));
   await tick();
   assert.ok(frame.classList.contains('is-paused'));
   assert.equal(label.textContent, '已暂停 AI · 已阻止后续操作');
@@ -1281,6 +1362,7 @@ test('a failed pause/resume never claims success; newer push wins over late repl
   assert.equal(btn.textContent, '暂停 AI');
   assert.match(p.part('label').textContent, /未确认/);
   assert.equal(p.part('pill')['data-outcome'], 'error');
+  assert.ok(!p.part('pill').classList.contains('is-working'));
   click();
   p.sendHud({ paused: true });
   finish.resolve(pauseReply(false));
