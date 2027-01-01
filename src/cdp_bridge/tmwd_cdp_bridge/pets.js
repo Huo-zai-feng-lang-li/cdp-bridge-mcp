@@ -211,8 +211,8 @@
     path(jaw, 'dragon-tongue', 'M21 81 C34 81 39 69 54 72 Q43 82 21 81Z', '#ec3030', 'none');
     path(jaw, null, 'M28 81 Q42 73 49 73 Q41 74 36 80Z', '#ff8455', 'none');
     path(jaw, 'dragon-tusks', 'M24 82 Q20 79 20 75 Q25 80 30 82Z M35 82 Q33 80 34 76 Q36 79 41 80Z M46 78 Q44 75 45 72 L52 75Z', cream, wine, 1.25);
-    path(head, 'dragon-fangs', 'M23 65 Q23 74 33 79 Q30 73 32 66Z M35 66 Q35 71 40 74 Q39 70 42 65Z M44 64 Q44 69 48 71 L52 62Z M54 62 L57 68 L60 61Z', ivory, wine, 1.45);
-    path(head, null, 'M25 68 Q25 72 31 76 Q28 72 29 68Z M36 67 L39 71 L39 67Z M46 66 L48 69 L49 65Z', '#f4bc65', 'none');
+    path(head, 'dragon-fangs', 'M22 65 Q21 76 33 81 Q29 74 33 66Z M35 66 Q34 72 40 76 Q39 70 43 65Z M44 64 Q44 70 48 72 L52 62Z M54 62 L57 68 L60 61Z', ivory, wine, 1.45);
+    path(head, null, 'M24 68 Q24 73 30 78 Q27 73 28 68Z M36 67 L39 73 L39 67Z M46 66 L48 69 L49 65Z', '#f4bc65', 'none');
 
     path(head, 'dragon-face', 'M15 63 Q16 52 28 55 Q34 56 40 46 Q44 41 41 32 Q47 38 54 39 Q66 36 78 41 Q77 47 70 52 Q77 54 85 51 Q81 59 71 60 Q74 64 80 64 Q75 70 65 70 Q59 62 51 65 Q27 73 15 63Z', gold, wine, 2.2);
     path(head, null, 'M35 55 Q41 47 48 44 Q61 40 74 42 C69 45 64 55 61 57 Q68 55 76 55 Q66 57 65 61 L72 65 Q66 67 60 63 Q54 60 46 63Z', amber, 'none');
@@ -224,12 +224,12 @@
     path(head, 'dragon-nostril', 'M15 61 Q13 55 19 54 Q23 52 27 57 Q27 61 23 60 Q21 59 19 64 Q17 64 15 61Z', wine, '#290e1b', 1.35);
     path(head, null, 'M16 58 Q18 54 23 56 Q19 56 18 60Z M25 54 Q30 51 32 57 Q28 54 25 55Z M33 57 Q39 61 46 61 Q37 63 33 57Z', ivory, 'none');
     const eyes = add(head, 'g', 'pet-eyes-open');
-    path(eyes, 'dragon-socket', 'M38 52 Q52 44 70 42 Q66 45 62 54 C57 62 43 62 38 52Z', '#260c1c', wine, 2.2);
-    path(eyes, 'dragon-iris', 'M41 53 Q50 48 64 45 C61 53 56 59 48 58 Q44 57 41 53Z', '#f31d10', '#ff641a', 1.1);
-    path(eyes, 'dragon-eye-fire', 'M44 54 Q50 52 57 48 Q58 54 53 57 Q48 59 44 54Z', '#ffce31', 'none');
+    path(eyes, 'dragon-socket', 'M37 52 Q52 43 72 41 Q67 45 63 54 C58 63 42 63 37 52Z', '#260c1c', wine, 2.2);
+    path(eyes, 'dragon-iris', 'M40 53 Q50 47 66 44 C62 54 56 60 48 59 Q43 58 40 53Z', '#ff2b0c', '#ff9e19', 1.35);
+    path(eyes, 'dragon-eye-fire', 'M42 54 Q51 50 60 47 Q58 55 54 57 Q47 61 42 54Z', '#fff16a', 'none');
     path(eyes, null, 'M45 55 Q52 58 56 52 Q53 60 45 55Z', ivory, 'none');
-    path(eyes, 'dragon-pupil', 'M51 48 Q46 53 50 58.5 Q55 53 51 48Z', '#190717', 'none');
-    add(eyes, 'circle', 'pet-glint', { cx: 48.4, cy: 52.2, r: 1.65 });
+    path(eyes, 'dragon-pupil', 'M51 47 Q47 53 50 59 Q54 53 51 47Z', '#190717', 'none');
+    add(eyes, 'circle', 'pet-glint', { cx: 47.5, cy: 52.5, r: 1.9 });
     path(head, 'pet-eyes-closed', 'M42 52 Q52 59 64 49');
     path(head, 'dragon-brow', 'M35 39 Q41 46 47 43 C56 36 66 40 79 33 Q76 39 68 41 Q72 43 78 41 C72 48 62 43 54 48 Q45 52 40 54 Q35 49 35 39Z', crimson, wine, 1.85);
     path(head, null, 'M38 44 Q42 48 48 45 C56 39 66 41 74 37 Q70 41 62 42 Q50 45 41 51Z', flare, 'none');
@@ -286,30 +286,77 @@
     path(cloud, null, 'M159 144 Q168 144 170 136 L173 143 L178 141 L167 148Z', '#ffdf56', 'none');
   }
 
-  // Keep both riders small: one path each for chain runs and link highlights.
-  function drawRider(face) {
-    const dragon = add(face, 'g', 'dragon', { 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
-    const tail = add(dragon, 'g', 'dragon-tail');
-    path(tail, 'dragon-flame', 'M132 30 Q129 20 145 9 Q142 15 143 19 Q158 15 161 5 Q164 15 154 22 Q161 22 166 15 Q165 29 145 31 Q150 36 157 35 Q143 41 132 30Z', vermilion, wine);
-    path(tail, null, 'M135 29 Q140 21 154 16 Q150 22 145 24 Q153 25 161 21 Q156 27 144 27 L149 31Z', gold, 'none');
-    path(dragon, 'dragon-spines', 'M31 28 Q43 28 50 26 L47 34 Q54 35 59 31 Q57 38 56 39 L70 32 Q68 26 69 21 Q72 24 77 23 Q76 16 80 11 Q81 14 85 14 Q86 9 93 5 Q91 11 95 13 Q102 14 106 10 Q106 17 102 20 Q108 22 116 18 Q115 25 111 29 Q117 31 122 27 L121 36 L133 29 L124 50 L110 49 L90 22 L59 56Z', vermilion, wine);
-    const coil = 'M32 30 C44 30 43 50 60 50 S76 19 91 19 S102 47 119 47 Q132 47 137 28';
-    for (const [stroke, width] of [[wine, 17], [amber, 13], [gold, 9]]) path(dragon, 'dragon-coil', coil, 'none', stroke, width);
-    path(dragon, 'dragon-belly', 'M32 34 C41 34 40 55 60 55 S79 24 91 24 S99 52 119 52 Q136 52 140 29', 'none', cream, 3.5);
-    path(dragon, 'dragon-scales', 'M55 45 q6 2 0 6 M67 44 q5 0 3 5 M75 30 q4 -1 5 3 M87 15 q6 3 0 6 M104 32 q6 1 3 5 M117 43 q6 3 0 6 M129 37 q5 1 4 5', 'none', bronze, 1.6);
-    const claws = 'M47 43 Q51 57 45 58 L31 62 Q26 58 22 61 M31 62 Q25 63 23 68 M31 62 Q29 67 31 71 M108 40 Q113 55 118 58 L109 64 Q104 60 99 63 M109 64 Q103 65 101 71 M109 64 Q108 69 111 73';
-    path(dragon, 'dragon-claw', claws, 'none', wine, 6);
-    path(dragon, null, claws, 'none', gold, 3);
-    path(dragon, 'dragon-mane', 'M24 17 Q38 19 42 12 L40 17 Q48 17 56 8 Q55 17 47 21 Q54 23 62 17 Q60 27 47 28 Q50 32 57 31 Q52 37 40 32 Q45 38 47 38 Q38 41 35 37 Q32 41 35 45 Q22 42 23 34Z', vermilion, wine);
-    path(dragon, 'dragon-antler', 'M23 22 Q29 16 25 4 Q29 5 31 10 Q35 8 37 2 Q39 6 36 11 Q42 11 48 6 Q46 14 35 16 L31 23Z', cream, wine);
-    path(dragon, 'dragon-face', 'M8 29 Q10 23 17 27 Q22 15 32 20 Q37 21 42 17 Q41 23 35 27 Q38 29 42 28 Q40 33 28 35 Q21 43 9 38Z', gold, wine);
-    path(dragon, null, 'M16 30 Q10 25 7 31 Q7 36 14 35 Q18 35 24 32 L11 39 Q22 40 27 33 M18 25 Q24 27 35 20 Q29 24 28 29 Q22 32 18 25Z', wine, wine, 1.2);
-    path(dragon, 'dragon-iris', 'M20 27 Q25 26 31 23 Q26 33 20 27Z', '#ff2510', wine, .95);
-    path(dragon, 'dragon-fangs', 'M9 36 Q10 41 15 43 L15 36 Q16 39 19 40 L21 35Z M22 27 L25 26 L24 29Z M11 30 Q13 29 14 31Z', ivory, wine, .65);
-    const links = 'M36 38 l12 -8 M59 40 l3 18 M82 14 l11 13 M97 12 l-6 15 M124 37 l-8 17';
-    path(dragon, 'dragon-links', links, 'none', iron, 5);
-    add(dragon, 'path', 'dragon-glints', { d: links, stroke: edgeLight, 'stroke-width': 2.2, 'stroke-dasharray': '2 3' });
-    path(dragon, 'dragon-whiskers', 'M14 31 C3 31 0 18 11 15 C3 20 8 29 15 29Z M14 32 C-4 36 1 56 30 40 C10 48 1 40 15 34Z', cream, wine, 1.05);
+  // Keep the dragon preference; only the resting form is an ox.
+  function drawCub(face) {
+    const dark = '#50202a', mango = '#ffb72b', hoof = '#754033', red = '#ce1c23';
+    const root = add(face, 'g', 'dragon', { 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+    const oval = (parent, cx, cy, rx, ry, fill) => add(parent, 'ellipse', null, { cx, cy, rx, ry, fill });
+    oval(root, 60, 112, 32, 4, '#51242230');
+    path(root, 'pet-chain', 'M60 110 L60 127');
+    const calf = add(root, 'g', 'ox-calf');
+    const tail = add(calf, 'g', 'ox-tail');
+    path(tail, null, 'M81 96 C92 106 103 103 105 86', 'none', dark, 8);
+    path(tail, null, 'M81 96 C92 106 103 103 105 86', 'none', mango, 3.4);
+    path(tail, null, 'M105 89 C96 85 98 76 113 69 C110 77 119 88 105 89Z', hoof, dark, 2.5);
+    path(tail, null, 'M104 84 Q102 81 108 77', 'none', '#d0874e', 2.3);
+    path(calf, 'ox-body', 'M39 70 Q11 113 60 112 Q109 113 81 70Z', mango, dark, 2.8);
+    path(calf, null, 'M29 72 Q60 103 91 72 L82 65 H38Z', red, dark, 2.6);
+    const feet = add(calf, 'g', 'ox-hooves');
+    for (const x of [34, 86]) {
+      const foot = add(feet, 'g', null, { transform: `translate(${x} 105)` });
+      path(foot, null, 'M-10 0 Q-10 -14 0 -12 Q10 -12 10 0Z', cream, dark, 2.4);
+      path(foot, null, 'M-10 -2 Q0 -5 10 -2 Q16 12 3 9 L0 7 L-3 9 Q-16 12 -10 -2Z', hoof, dark, 2.5);
+      path(foot, null, 'M0 0 L0 7', 'none', dark, 2.5);
+      path(foot, null, 'M-7 2 L-4 1 M4 1 L6 1', 'none', '#dfa173', 1.8);
+    }
+
+    // The 福 seal stays at (60, 95) as the button during flight.
+    const charm = add(calf, 'g', 'ox-charm');
+    path(charm, null, 'M49 79 H71 L76 84 V106 L71 111 H49 L44 106 V84Z', gold, dark, 2.6);
+    path(charm, null, 'M50 82 H70 L73 85 V105 L70 108 H50 L47 105 V85Z', red, '#fff3ac', 1.3);
+    path(charm, null, 'M51 85.5 L53 87 M49.5 90 H55 Q53 95 49 98 M52.5 95 V104.5 M53 94 L55 96', 'none', cream, 2.2);
+    path(charm, null, 'M58 85.5 H70 M59 89 H69 V93 H59Z M58.5 96.5 H70 V104.5 H58.5Z M64 96.5 V104.5 M58.5 100.5 H70', 'none', cream, 2);
+
+    const head = add(calf, 'g', 'ox-head');
+    for (const transform of ['translate(0 0)', 'translate(120 0) scale(-1 1)']) {
+      const arm = add(calf, 'g', null, { transform });
+      path(arm, null, 'M31 78 Q23 88 35 96 L44 85 L39 82', mango, dark, 2.5);
+      path(arm, null, 'M34 93 Q34 86 42 85 Q49 88 46 97 Q42 102 34 93Z M41 92 L46 95', hoof, dark, 2.3);
+      const side = add(head, 'g', null, { transform });
+      path(side, 'ox-ear', 'M33 36 Q21 26 5 35 Q8 56 31 47Z', mango, dark, 2.8);
+      path(side, null, 'M27 40 Q21 35 11 38 Q17 48 27 44Z', '#fa8770', '#b44928', 1.6);
+      path(side, 'ox-horn', 'M40 20 Q21 21 15 5 C9 20 15 34 30 36Z', '#ffe2a0', dark, 3);
+      path(side, null, 'M17 22 Q24 28 34 25 L29 34 Q21 32 17 22Z', '#df944b', 'none');
+      path(side, null, 'M16 14 Q18 21 25 23', 'none', ivory, 2.8);
+    }
+    path(head, 'ox-face', 'M21 48 C21 25 38 15 60 15 S99 25 99 48 C106 68 86 78 60 78 S14 68 21 48Z', mango, dark, 3);
+    path(head, null, 'M25 43 Q30 19 60 19 Q90 19 95 43 Q85 29 60 29 Q35 29 25 43Z', '#ffdc60', 'none');
+    path(head, null, 'M22 57 Q28 51 39 58 Q60 65 81 58 Q92 51 98 57 C94 83 26 83 22 57Z', '#ffe590', 'none');
+    path(head, null, 'M44 20 Q49 8 61 12 Q69 13 71 9 Q74 22 62 25 Q54 27 54 20 Q51 18 44 20Z', '#ffcf3d', dark, 2.5);
+    path(head, null, 'M53 16 Q58 14 64 17', 'none', ivory, 2.6);
+    path(head, null, 'M32 33 Q36 28 42 30 M88 33 Q84 28 78 30', 'none', ivory, 3.5);
+    const eyes = add(head, 'g', 'pet-eyes-open');
+    for (const x of [38, 82]) {
+      oval(eyes, x, 43, 9, 10, '#321724');
+      oval(eyes, x, 47.5, 6.2, 4, '#b5531d');
+      oval(eyes, x, 44.5, 6.6, 5, '#321724');
+      oval(eyes, x - 2.8, 39, 3.3, 3.5, '#fff');
+      oval(eyes, x + 3.4, 45, 1.6, 1.6, ivory);
+    }
+    path(head, 'pet-eyes-closed', 'M33 44 Q40 51 47 44 M73 44 Q80 51 87 44');
+    path(head, 'pet-eyes-happy', 'M33 46 Q40 35 47 46 M73 46 Q80 35 87 46');
+    path(head, 'pet-brows-worry', 'M33 33 Q39 33 44 28 M87 33 Q81 33 76 28');
+    oval(head, 31, 59, 6.6, 4, '#ff8868');
+    oval(head, 89, 59, 6.6, 4, '#ff8868');
+    path(head, null, 'M28 59 L29 57 M32 60 L33 58 M87 60 L88 58 M91 59 L92 57', 'none', '#ffdad0', 1.7);
+    const muzzle = add(head, 'g', 'ox-muzzle');
+    path(muzzle, null, 'M35 64 C35 55 46 51.5 60 51.5 S85 55 85 64 C85 83 35 83 35 64Z', '#ffad9e', dark, 2.6);
+    oval(muzzle, 60, 62.5, 22, 9.5, '#ffd0bf');
+    oval(muzzle, 48, 61, 3.6, 4.1, '#301820');
+    oval(muzzle, 72, 61, 3.6, 4.1, '#301820');
+    path(muzzle, null, 'M55 55 Q59 54 62 55', 'none', ivory, 2.5);
+    path(muzzle, 'pet-mouth', 'M53 67 Q60 74 67 67');
+    path(muzzle, 'pet-mouth-sad', 'M54 70 Q60 65 66 70');
   }
 
   function drawMood(face, sheep) {
@@ -323,32 +370,28 @@
     add(add(hearts, 'g', null, { transform: 'translate(105 28) rotate(-14) scale(0.46)' }), 'path', 'pet-heart', { d: heartPath });
   }
 
-  function createFace(id, mini = false) {
-    id = normalize(id);
+  function petSvg(id, viewBox) {
     const face = document.createElementNS(ns, 'svg');
     face.setAttribute('class', 'hud-dot');
     face.setAttribute('data-pet', id);
-    face.setAttribute('viewBox', id === 'sheep' ? '0 0 120 120' : mini ? '0 0 168 84' : '0 0 336 168');
+    face.setAttribute('viewBox', viewBox);
     face.setAttribute('aria-hidden', 'true');
     face.setAttribute('focusable', 'false');
-    if (id === 'sheep') drawSheep(face);
-    else if (mini) drawRider(face);
-    else drawDragon(face);
-    if (!mini) drawMood(id === 'sheep' ? face : add(face, 'g', null, { transform: 'translate(217 3)' }), id === 'sheep');
     return face;
   }
 
-  function createHandle() {
-    const face = document.createElementNS(ns, 'svg');
-    face.setAttribute('class', 'hud-dot');
-    face.setAttribute('data-pet', 'dragon');
-    face.setAttribute('viewBox', '0 0 148 112');
-    face.setAttribute('aria-hidden', 'true');
-    face.setAttribute('focusable', 'false');
-    const portrait = add(face, 'g', 'dragon-grip', { transform: 'translate(145 3) scale(-1 1)',
-      'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
-    drawHead(portrait);
-    path(face, 'pet-chain', 'M74 92 L74 119');
+  function createFace(id) {
+    id = normalize(id);
+    const face = petSvg(id, '0 0 120 120');
+    if (id === 'sheep') drawSheep(face);
+    else drawCub(face);
+    drawMood(face, id === 'sheep');
+    return face;
+  }
+
+  function createLongDragon() {
+    const face = petSvg('dragon', '0 0 336 168');
+    drawDragon(face);
     return face;
   }
 
@@ -462,6 +505,12 @@
     .hud-pet:is(:hover,:focus-visible) .pet-head { transform: rotate(6deg); }
     .hud-pet:active .pet-head { transform: translateY(4px) scaleY(.92); }
     .hud-dot[data-pet="dragon"] { --pet-ink: #53270f; --pet-gold: #efb334; --pet-pink: #f25f55; }
+    .ox-calf { transform-origin: 60px 110px; }
+    .ox-head { transform-origin: 60px 78px; }
+    .ox-tail { transform-origin: 81px 100px; }
+    .hud-pill.is-paused .ox-head { transform: translateY(4px) rotate(-5deg); }
+    .hud-pill:not(.is-paused) .hud-pet:is(:hover,:focus-visible) .ox-head { transform: rotate(5deg); }
+    .hud-pill:not(.is-paused) .hud-pet:active .ox-head { transform: translateY(4px) scaleY(.94); }
     .dragon-body { transform-origin: 69px 135px; }
     .dragon-wave { transform-origin: 118px 108px; }
     .dragon-haunch { transform-origin: 235px 98px; }
@@ -492,7 +541,7 @@
     .hud-pill[data-outcome='success'] .dragon-maw { transform: rotate(6deg); }
     .hud-pill[data-outcome='success'] :is(.dragon-iris,.dragon-mane-rim,.dragon-embers) { fill: #ffb70a; }
     .hud-pill[data-outcome='success'] .dragon-link-glints { stroke: #ffe68b; }
-    .hud-pill:not(.is-paused) .hud-pet [data-pet='dragon'] .pet-eyes-open { opacity: 1; }
+    .hud-pet.is-unfurled .dragon-head .pet-eyes-open { opacity: 1; }
     .hud-pill.is-paused .dragon-body { transform: scaleY(.68); }
     .hud-pill.is-paused .dragon-head { transform: translateY(10px) rotate(-16deg); }
     .hud-pill.is-paused .dragon-tail { transform: rotate(32deg); }
@@ -565,6 +614,11 @@
       @keyframes driftCloud { from { transform: translateX(-2px); } to { transform: translateX(2px); } }
       @keyframes sunrise { 0% { transform: scale(.7); } 45% { transform: scale(1.34); } }
       @keyframes sheepLeap { 30% { transform: translate(-4px,-8px) rotate(-9deg); } 62% { transform: translate(5px,-12px) rotate(9deg); } }
+      .ox-head { transition: transform .18s ease-out; }
+      .hud-pill.is-working .ox-calf { animation: calfBreathe 2.6s ease-in-out infinite alternate; }
+      .hud-pill.is-working .ox-tail { animation: calfWag 1.55s ease-in-out infinite alternate; }
+      @keyframes calfBreathe { to { transform: scale(1.01,.975); } }
+      @keyframes calfWag { from { transform: rotate(-5deg); } to { transform: rotate(5deg); } }
       .dragon-reach, .dragon-head, .dragon-pupil, .dragon-fetters { transition: transform .24s ease-out; }
       .hud-pill.is-working .hud-pet:not(:hover,:focus-visible,.is-firing) .dragon-fetters { animation: dragonChain 1.35s ease-in-out infinite alternate; }
       .hud-pill.is-working .dragon-embers { animation: dragonEmbers 1.65s ease-out infinite; }
@@ -611,5 +665,5 @@
       @keyframes dragonBurst { 50% { transform: translate(2px,-6px) rotate(25deg) scale(1.25); } }
     }
   `;
-  globalThis.__cdpBridgePets = { normalize, createFace, createHandle, createFire, createChains, css };
+  globalThis.__cdpBridgePets = { normalize, createFace, createLongDragon, createFire, createChains, css };
 })();

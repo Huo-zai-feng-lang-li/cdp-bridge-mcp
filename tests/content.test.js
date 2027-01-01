@@ -33,8 +33,10 @@ class Element {
     return { top, bottom: top + 54, left: 300, right: 500 };
   }
   get isConnected() { return Boolean(this.parent); }
+  get transform() { return { baseVal: { consolidate: () => null } }; }
+  set transform(value) { this.transformText = value; }
   setAttribute(name, value) { this[name] = value; }
-  getAttribute(name) { return this[name] ?? null; }
+  getAttribute(name) { return (name === 'transform' ? this.transformText : this[name]) ?? null; }
   addEventListener(type, callback) { this.listeners.push({ type, callback }); }
   removeEventListener(type, callback) { this.listeners = this.listeners.filter(x => x.type !== type || x.callback !== callback); }
   emit(type, props = {}) {
@@ -44,6 +46,7 @@ class Element {
   }
   attachShadow() {
     const root = new Element();
+    root.host = this;
     this.shadowRoot = root;
     return root;
   }
@@ -60,6 +63,7 @@ class Element {
     return null;
   }
   querySelector(selector) {
+    if (selector.startsWith('.') && this.children.length) return this.findByClass(selector.slice(1));
     if (!this.innerHTML?.includes(`class="${selector.slice(1)}"`)) return null;
     if (!this.parts.has(selector)) this.parts.set(selector, new Element());
     return this.parts.get(selector);
@@ -264,10 +268,11 @@ test('HUD pet feedback and focus brackets do not move the hit targets', () => {
   const rule = selector => css.split(`${selector} {`)[1]?.split('}')[0] || '';
   assert.match(rule('.hud-pill button'), /pointer-events: none;/);
   assert.match(rule('.hud-pill.is-visible .hud-btn'), /pointer-events: auto;/);
-  const hit = css.match(/\.hud-dot\[data-pet="sheep"\] \*,[^{}]+\{ pointer-events: visiblePainted; \}/)[0];
-  for (const part of ['face','snout','jaw']) assert.ok(hit.includes('.dragon-' + part));
-  assert.doesNotMatch(hit, /coil|front|hind|whiskers|tail|cloud|pearl|sheen/);
-  assert.match(rule('.hud-pill.is-visible .hud-pet.is-spatial'), /pointer-events: auto/);
+  assert.match(rule('.hud-pill.is-visible .hud-pet:has([data-pet="dragon"])'), /pointer-events: auto;/);
+  assert.match(rule('.hud-pill.is-visible .hud-pet .hud-dot[data-pet="sheep"] *'), /pointer-events: visiblePainted;/);
+  assert.doesNotMatch(css, /[.]is-spatial/);
+  assert.match(rule('.hud-pet.is-roaming .ox-calf > :not(.ox-charm)'), /visibility: hidden;/);
+  assert.match(rule('.hud-pet.is-roaming .ox-charm'), /transform:/);
   assert.match(rule('.hud-pill.is-visible .hud-pet .hud-dot :is(.pet-ground, .pet-chain, .pet-hearts, .pet-hearts *, .pet-zzz, .pet-zzz *)'), /pointer-events: none;/);
   assert.match(rule('.hud-pet:hover .hud-dot'), /transform:/);
   assert.match(rule('.hud-pill.is-working .pet-brows'), /opacity: 1/);
@@ -355,8 +360,9 @@ test('the pet stage is not a capsule; its bubble wraps and narrow screens keep b
   assert.doesNotMatch(rule('pill'), /width: 420px/);
   assert.match(rule('stage'), /flex: none;/);
   assert.match(rule('stage'), /flex-direction: column;/);
-  assert.match(rule('stage'), /width: min[(]384px, calc[(]100vw - 24px[)][)];/);
-  assert.match(rule('pet'), /aspect-ratio: 336 [/] 168;/);
+  assert.match(rule('stage'), /width: min[(]108px, calc[(]100vw - 24px[)][)];/);
+  assert.match(rule('stage:has([data-pet="sheep"])'), /width: min[(]154px, calc[(]100vw - 24px[)][)];/);
+  assert.match(rule('pet'), /aspect-ratio: 1;/);
   assert.match(rule('btn'), /position: relative;/);
   assert.match(rule('bubble'), /flex: 0 1 200px/);
   assert.match(rule('bubble'), /pointer-events: none;/);
@@ -385,27 +391,27 @@ test('both pets leave a 10px gap between controls, and their chains reach the no
     const rule = name => css.split(`.hud-${name} {`)[1].split('}')[0];
     const px = (name, prop) => parseFloat(rule(name).split(`${prop}: `)[1]);
     const gap = px('stage', 'gap');
-    assert.ok(gap >= 8);
+    assert.equal(gap, 10);
     assert.equal(px('btn', 'min-height'), 44);
     assert.equal(px('btn', 'min-width'), 94);
     assert.match(rule('btn::after'), /pointer-events: none;/);
     assert.match(rule('pet'), /overflow: visible;/);
     assert.match(rule('pet .hud-dot'), /overflow: visible;/);
     assert.match(rule('pet .hud-dot'), /bottom: 0;/);
+    assert.match(rule('pet .hud-dot'), /height: 100%;/);
     assert.match(rule('pet .hud-dot[data-pet="sheep"]'), /height: min[(]164px, 100%[)]/);
     const ringTop = gap + px('btn', 'border') + px('btn::after', 'top');
     assert.ok(ringTop > 0, 'ring must clear the paws');
     const dot = p.part('dot');
     const height = Number(dot.getAttribute('viewBox').split(' ')[3]);
     const end = Number(dot.findByClass('pet-chain').getAttribute('d').split(' ').at(-1));
-    for (const width of [1536, 573, 572, 561, 560, 520, 390, 320, 280, 160, 140]) {
-      const stage = Math.min(384, width - 24);
-      const available = stage * 168 / 336;
-      if (width >= 390) assert.ok(stage >= 300 && available >= 140);
+    assert.equal(end, 127);
+    for (const width of [1536, 621, 620, 390, 320, 280, 160, 140]) {
+      const stage = Math.min(petId === 'sheep' ? 154 : 108, width - 24);
       const bubble = width <= 620 ? Math.min(228, width - 24) : 200;
       const row = width <= 620 ? Math.max(stage, bubble) : stage + bubble + px('pill', 'gap');
       assert.ok(row <= width - 16);
-      const scale = (petId === 'sheep' ? Math.min(164, available) : available) / height;
+      const scale = stage / height;
       const reach = (end - height) * scale;
       assert.ok(reach - 2 >= ringTop && reach < gap, `${width} ${petId} chain reaches ring through hover lift`);
       assert.ok(stage >= px('btn', 'min-width'));
@@ -444,28 +450,47 @@ function checkArtBounds(group, left, top, right, bottom) {
   }
 }
 
-test('dragon is the migration fallback, with original anatomy and accessible controls', () => {
+test('the default and migrated dragon is a small ox calf with accessible transformation controls', () => {
   const p = page();
   p.init({});
   p.sendHud({ phase: 'start' });
   for (const value of [undefined, null, 'invalid', 1, {}, ['sheep']]) {
     p.choose(value);
     const pet = p.part('pet');
-    assert.equal(pet.getAttribute('aria-label'), '业火铁链金龙（三爪）');
-    assert.match(pet.getAttribute('aria-description'), /喷火.*锁链.*穿屏.*不会暂停或恢复 AI/);
+    assert.equal(pet.getAttribute('aria-label'), '小金牛');
+    assert.match(pet.getAttribute('aria-description'), /变身.*喷火.*锁链.*穿屏.*飞完变回小金牛.*不会暂停或恢复 AI/);
+    assert.doesNotMatch(pet.getAttribute('aria-description'), /小金龙/);
     assert.doesNotMatch(pet.getAttribute('aria-description'), /分身|双龙|巡游/);
-    assert.equal(p.part('dot').getAttribute('viewBox'), '0 0 336 168');
-    assert.equal(p.part('dot').getAttribute('aria-hidden'), 'true');
+    assert.equal(p.part('dot').getAttribute('viewBox'), '0 0 120 120');
+    assert.equal(p.part('dot').getAttribute('data-pet'), 'dragon');
   }
   const face = p.part('dot');
+  checkPetSvg(face);
+  const calf = face.findByClass('dragon').findByClass('ox-calf');
+  for (const part of ['ox-head', 'ox-hooves', 'ox-horn', 'ox-tail', 'ox-charm', 'ox-muzzle']) assert.ok(calf.findByClass(part), part);
+  for (const part of ['pet-eyes-open', 'pet-eyes-closed', 'pet-zzz', 'pet-chain']) assert.ok(face.findByClass(part), part);
+  for (const part of ['dragon-whiskers', 'cub-whiskers', 'pet-whiskers']) assert.equal(face.findByClass(part), null, part);
+  for (const part of ['dragon-coil', 'dragon-fangs']) assert.equal(face.findByClass(part), null, part);
+  const pets = p.context.__cdpBridgePets;
+  assert.equal(pets.createFace(undefined)['data-pet'], 'dragon');
+  assert.equal(pets.createFace('cat')['data-pet'], 'sheep');
+  const css = p.hud().shadowRoot.children[0].textContent;
+  const media = css.split('@media (prefers-reduced-motion: no-preference) {').slice(1);
+  for (const motion of ['calfBreathe', 'calfWag']) {
+    assert.ok(media.some(block => block.includes(`animation: ${motion} `) && block.includes(`@keyframes ${motion} {`)), motion);
+  }
+});
+
+test('the transformed dragon retains the full three-clawed artwork and coiled silhouette', () => {
+  const p = page();
+  const face = p.context.__cdpBridgePets.createLongDragon();
+  assert.equal(face.viewBox, '0 0 336 168');
+  assert.equal(face.findByClass('ox-calf'), null);
   for (const part of ['head', 'antler', 'mane', 'whiskers', 'spines', 'scales', 'claw', 'coil', 'tail', 'pearl', 'cloud']) {
     assert.ok(face.findByClass(`dragon-${part}`), part);
   }
-  for (const part of ['eyes-closed','eyes-open','zzz']) {
-    assert.ok(face.findByClass(`pet-${part}`), part);
-  }
+  for (const part of ['eyes-closed', 'eyes-open']) assert.ok(face.findByClass(`pet-${part}`), part);
   assert.equal(face.findByClass('dragon').getAttribute('transform'), 'translate(336 0) scale(-1 1)');
-  assert.equal(face.findByClass('pet-zzz').parent.getAttribute('transform'), 'translate(217 3)');
   const coils = byClass(face, 'dragon-coil');
   assert.equal(coils.length, 4);
   // Read the generated dorsal contours rather than accepting a class on a short icon.
@@ -495,14 +520,7 @@ test('dragon is the migration fallback, with original anatomy and accessible con
   assert.ok(face.findByClass('dragon-head').findByClass('dragon-fangs'));
   assert.ok(face.findByClass('dragon-wave').findByClass('dragon-haunch'));
   checkPetSvg(face);
-  const pets = p.context.__cdpBridgePets;
-  assert.equal(pets.createFace(undefined)['data-pet'], 'dragon');
-  assert.equal(pets.createFace('cat')['data-pet'], 'sheep');
-  const handle = pets.createHandle();
-  checkPetSvg(handle);
-  assert.equal(handle.viewBox, '0 0 148 112');
-  assert.ok(handle.findByClass('dragon-grip').findByClass('dragon-face'));
-  const css = p.hud().shadowRoot.children[0].textContent;
+  const css = p.context.__cdpBridgePets.css;
   const dragonMedia = css.split('@media (prefers-reduced-motion: no-preference) {').find(s => s.includes('animation: dragonSwim'));
   for (const motion of ['dragonSwim', 'dragonFlick', 'dragonFan', 'dragonFloat', 'dragonShine', 'dragonDoze', 'dragonWave', 'dragonCurl', 'dragonBurst']) {
     assert.ok(dragonMedia.includes(`animation: ${motion} `) && dragonMedia.includes(`@keyframes ${motion} {`));
@@ -575,29 +593,86 @@ test('manual fire and chains stay local and clean up without a replay', () => {
   assert.deepEqual(p.runtimeSent, [{ cmd: 'hud_pause_get' }]);
 });
 
-test('only trusted clicks launch the main dragon, without an extra layer or relay', () => {
+// Keep the real SVG material walk, mount, painting and frame lifecycle; only skip rasterization.
+function canvasPage(hasContext = true) {
   const p = page();
-  const launches = [];
-  p.window.Path2D = class {};
-  p.context.__cdpBridgeFlight.mount = () => ({ launch: (flip = false) => launches.push(flip), destroy() {} });
+  p.window.Path2D = p.context.Path2D = class {
+    moveTo() {} lineTo() {} arc() {} closePath() {} bezierCurveTo() {} quadraticCurveTo() {}
+  };
+  const create = p.document.createElement;
+  const gradient = () => ({ addColorStop() {} });
+  p.document.createElement = name => {
+    const el = create(name);
+    if (name === 'canvas') el.getContext = () => hasContext ? {
+      save() {}, restore() {}, setTransform() {}, translate() {}, scale() {}, rotate() {},
+      fill() {}, stroke() {}, arc() {}, beginPath() {}, lineTo() {}, closePath() {}, fillRect() {}, clearRect() {},
+      createLinearGradient: gradient, createRadialGradient: gradient,
+      drawImage() { el.paints = (el.paints || 0) + 1; },
+    } : null;
+    return el;
+  };
+  return p;
+}
+
+test('one trusted click draws a long dragon, then docks back to the same calf without an idle canvas', () => {
+  const p = canvasPage();
+  const pets = p.context.__cdpBridgePets, create = pets.createLongDragon;
+  let adults = 0;
+  pets.createLongDragon = () => { adults++; return create(); };
   p.init({});
   p.sendHud({ phase: 'start' });
-  const pet = p.part('pet');
-  pet.getBoundingClientRect = () => ({ left: 800, right: 956, top: 10, bottom: 142 });
+  const pet = p.part('pet'), cub = p.part('dot');
+  pet.getBoundingClientRect = () => ({ left: 800, right: 908, top: 10, bottom: 118 });
+  pet.emit('pointerenter', { isTrusted: true });
   pet.emit('click', { isTrusted: false });
-  assert.deepEqual(launches, []);
+  assert.equal(adults, 0);
+  assert.equal(p.part('flight'), null);
+  assert.equal(p.frames.size, 0);
   pet.emit('click', { isTrusted: true });
-  assert.deepEqual(launches, [false]);
-  assert.ok(pet.classList.contains('is-petted'));
+  const canvas = p.part('flight');
+  assert.equal(adults, 1);
+  assert.ok(canvas?.inert && canvas.paints > 0);
+  assert.match(canvas.style.cssText, /pointer-events:none/);
+  assert.equal(canvas['aria-hidden'], 'true');
+  assert.ok(pet.classList.contains('is-roaming'));
+  assert.equal(p.part('dot'), cub);
   assert.ok(p.part('fire') && p.part('chains'));
   assert.equal(p.part('btn').textContent, '暂停 AI');
   assert.equal(p.document.getElementById('cdp-bridge-patrol'), undefined);
-  p.sendHud({ phase: 'end', outcome: 'error' });
-  p.advance(1000);
-  assert.ok(pet.classList.contains('is-petted'));
-  p.advance(600);
-  assert.ok(!pet.classList.contains('is-petted'));
+  p.advance(300); p.frame();
+  const painted = canvas.paints;
+  p.advance(3600); p.frame();
+  assert.equal(p.part('fire'), null);
+  assert.ok(canvas.paints > painted && canvas.isConnected, 'flight outlasts the fire');
+  p.advance(4000); p.frame();
+  assert.equal(p.part('flight'), null);
+  assert.equal(p.frames.size, 0);
+  assert.ok(!pet.classList.contains('is-roaming'));
+  assert.ok(!p.hud().classList.contains('is-cruising'));
+  assert.equal(p.part('dot'), cub);
   assert.deepEqual(p.runtimeSent, [{ cmd: 'hud_pause_get' }]);
+});
+
+test('missing Path2D or a missing 2D context briefly reveals the adult SVG then restores the same calf', () => {
+  for (const p of [page(), canvasPage(false)]) {
+    p.init({});
+    p.sendHud({ phase: 'start' });
+    const pet = p.part('pet'), cub = p.part('dot');
+    pet.emit('click', { isTrusted: true });
+    const adult = p.part('dot');
+    assert.equal(adult.viewBox, '0 0 336 168');
+    assert.ok(adult.findByClass('dragon-coil') && adult.findByClass('dragon-fangs'));
+    assert.ok(pet.classList.contains('is-unfurled'));
+    assert.equal(p.part('flight'), null);
+    assert.equal(p.frames.size, 0);
+    p.sendHud({ phase: 'end', outcome: 'error' });
+    p.advance(1599);
+    assert.equal(p.part('dot'), adult);
+    assert.ok(pet.classList.contains('is-petted'));
+    p.advance(1);
+    assert.equal(p.part('dot'), cub);
+    assert.ok(!pet.classList.contains('is-unfurled') && !pet.classList.contains('is-petted'));
+  }
 });
 
 test('legacy visits during work do not create dragons, effects or replies', () => {
@@ -618,25 +693,55 @@ test('legacy visits during work do not create dragons, effects or replies', () =
 });
 
 test('rapid Enter activates only the original dragon, even with legacy visits', () => {
-  const p = page();
+  const p = canvasPage();
   p.init({});
   p.sendHud({ phase: 'start' });
   const tap = () => p.part('pet').emit('click', { detail: 0, isTrusted: true });
   tap();
-  const fire = p.part('fire');
-  assert.ok(fire);
+  const fire = p.part('fire'), canvas = p.part('flight');
+  assert.ok(fire && canvas);
   p.advance(500);
   p.part('pet').emit('click', { isTrusted: false });
   assert.equal(p.part('pet').classList.contains('is-flipping'), false);
   for (let i = 0; i < 50; i++) { tap(); p.legacyVisit(-1); }
   assert.ok(p.part('pet').classList.contains('is-flipping'));
   assert.equal(p.part('fire'), fire);
+  assert.equal(p.part('flight'), canvas);
+  assert.equal(p.frames.size, 1);
   assert.equal(p.document.getElementById('cdp-bridge-patrol'), undefined);
   assert.equal(byClass(p.hud().shadowRoot, 'dragon').length, 1);
   assert.equal(p.timers.size, 3, 'title, feedback and breath');
   assert.deepEqual(p.runtimeSent, [{ cmd: 'hud_pause_get' }]);
   p.advance(2150);
   assert.equal(p.timers.size, 1);
+  p.frame();
+  tap();
+  assert.ok(p.part('pet').classList.contains('is-flipping'));
+  assert.equal(p.part('flight'), canvas);
+  assert.equal(p.part('fire'), null, 'a mid-flight tap rolls without restarting the breath');
+});
+
+test('moving the button docks the dragon and leaves the original calf ready to launch again', () => {
+  const p = canvasPage();
+  p.init({});
+  p.sendHud({ phase: 'start' });
+  const pet = p.part('pet'), cub = p.part('dot');
+  const emit = (type, props) => pet.emit(type, { isTrusted: true, ...props });
+  const drag = () => {
+    emit('pointerdown', { clientX: 300, clientY: 50 });
+    emit('pointermove', { clientX: 400, clientY: 50 });
+    emit('pointerup', { clientX: 400, clientY: 50 });
+  };
+  for (const move of [drag, () => emit('keydown', { key: 'ArrowLeft' }), () => emit('contextmenu')]) {
+    emit('click', { detail: 0 });
+    assert.ok(p.part('flight'));
+    p.advance(2700); p.frame();
+    move();
+    assert.equal(p.part('flight'), null);
+    assert.equal(p.frames.size, 0);
+    assert.ok(!pet.classList.contains('is-roaming'));
+    assert.equal(p.part('dot'), cub);
+  }
 });
 
 test('hover, press, focus and pause use the same mounted dragon without global motion handlers', () => {
@@ -644,31 +749,41 @@ test('hover, press, focus and pause use the same mounted dragon without global m
   p.init({});
   p.sendHud({ phase: 'start' });
   const css = p.hud().shadowRoot.children[0].textContent;
-  assert.match(css, /:is\(:hover,:focus-visible,\.is-petted\) \.dragon-reach [{] transform: rotate/);
-  assert.match(css, /[.]hud-pet:active [.]dragon-head [{] transform: translate[(][^)]+[)] rotate/);
+  assert.match(css, /:hover[^{}]*:focus-visible[^{}]*[.]ox-head [{][^}]*transform:/);
+  assert.match(css, /[.]hud-pet:active [.]ox-head [{][^}]*transform:/);
   assert.ok(p.window.listeners.every(({ type }) => type !== 'pointermove'));
   assert.doesNotMatch(content, /setInterval/);
   const dragon = p.part('dot');
   p.part('pet').emit('click', { isTrusted: true });
+  assert.ok(p.part('pet').classList.contains('is-unfurled'));
   p.sendHud({ paused: true });
   assert.equal(p.part('fire'), null);
   assert.equal(p.part('dot'), dragon);
+  assert.ok(!p.part('pet').classList.contains('is-unfurled'));
   assert.equal(p.part('btn').textContent, '恢复 AI');
   p.advance(1600);
   assert.equal(p.part('pet').classList.contains('is-petted'), false);
 });
 
-test('pause, disabled, sheep and reduced motion cancel and suppress dragon effects', () => {
-  for (const cancel of [p => p.sendHud({ paused: true }), p => p.disabled(true),
-    p => p.choose('sheep'), p => { p.motion.matches = true; p.motion.emit('change'); }]) {
-    const p = page();
+test('pause, hide, disable, sheep and reduced motion cancel and suppress dragon effects', () => {
+  const chooseSheep = p => p.choose('sheep');
+  for (const cancel of [p => p.sendHud({ paused: true }), p => p.disabled(true), p => p.visibility('hidden'),
+    chooseSheep, p => { p.motion.matches = true; p.motion.emit('change'); }]) {
+    const p = canvasPage();
     p.init({});
     p.sendHud({ phase: 'start' });
-    p.part('pet').emit('click', { isTrusted: true });
-    assert.ok(p.part('fire'));
+    const pet = p.part('pet'), cub = p.part('dot');
+    pet.emit('click', { isTrusted: true });
+    assert.ok(p.part('fire') && p.part('flight'));
     cancel(p);
     assert.equal(p.part('fire'), null);
-    p.part('pet').emit('click', { isTrusted: true });
+    assert.equal(p.part('flight'), null);
+    assert.equal(p.frames.size, 0);
+    assert.ok(!pet.classList.contains('is-roaming'));
+    if (cancel === chooseSheep) assert.ok(pet.findByClass('pet-sheep'));
+    else assert.equal(p.part('dot'), cub);
+    pet.emit('click', { isTrusted: true });
+    assert.equal(p.part('flight'), null);
     assert.equal(p.part('fire'), null);
     assert.equal(p.part('chains'), null);
     assert.deepEqual(p.runtimeSent, [{ cmd: 'hud_pause_get' }]);

@@ -1,3 +1,15 @@
+# 最新接续状态 (2027-01-01 21:18)
+
+- **本轮需求与结果**：按用户最新要求，默认宠物由小金龙改为抱「福」牌的小金牛（寓意牛气冲天、福气满满）；点击或 Enter 仍变身赤瞳獠牙的三爪长龙，喷火、震链、穿屏，飞完变回小金牛。对照预览：[金牛 → 长龙](ox-to-dragon.png)（同源 SVG 与飞行画布排版对照，非页面截图）。
+- **v0.1.38（2027-01-01）**：三处版本号升到 0.1.38（`pyproject.toml`、`manifest.json`、中英 README）；扩展发布包实测 198.3 KB，README 仍记“约 200 KB”。
+- **实现**：`src/cdp_bridge/tmwd_cdp_bridge/pets.js` 的 `drawCub` 重绘为上弯牛角、牛耳、暖金圆脸、粉宽口鼻黑鼻孔、分趾牛蹄、毛穗尾与红底金边「福」牌（`ox-charm` 为 `ox-calf` 直接子节点，中心 60,95；纯 path 字形）；内部 `petId/data-pet` 仍为 `dragon` 以兼容已存偏好。待机动画改 `calfBreathe`/`calfWag`；`content.js` 飞行时仅留福牌、标题“点击化龙”；`popup.html` 与中英文 README 同步“小金牛（默认）/牛气冲天/福气满满/飞完变回小金牛”，瑞羊选项保留。`effects.js` 点击才挂画布，280ms 展开、1.65s 喷火后飞行 4.8s、200ms 收回。
+- **验收**：`node --test --test-isolation=none --test-reporter=spec tests/*.test.js` **254/254**；脚本语法与 `git diff --check` 通过；产品文件无“小金龙/幼龙/cub-”旧称残留。已重载扩展，新建后台空白页（焦点模拟、不切前台）实测：默认 `aria-label=小金牛`、双牛角/福牌/宽鼻齐备且无长身画布；鼠标点击与 Enter 均变身，约 6.2s 自动恢复；页面隐藏立即回收。
+- **改动文件**：`pets.js`、`content.js`、`effects.js`、`popup.html`、`README.md`、`doc/README_EN.md`、`tests/content.test.js`、`tests/hud.test.js`。
+- **未覆盖**：未刷新用户原页面（旧页若仍显示旧版图标可刷新）、未测触屏、未点真实工具栏弹窗、未改 Python 服务端。
+
+---
+
+
 # 最新接续状态 (2027-01-01 18:10)
 
 - **本轮核心**：用户要求“优化美化龙，AI 操控电脑”，随后追加“全屏动画有点影响看屏幕”。已完成两件事：①精绘默认三爪业火铁链金龙；②默认静默——日常只显示停靠金龙与状态气泡，只有点龙/Enter 才播放全屏特效。

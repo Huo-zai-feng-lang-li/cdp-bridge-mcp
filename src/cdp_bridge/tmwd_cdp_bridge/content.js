@@ -288,21 +288,21 @@
       pointer-events: none;
       -webkit-tap-highlight-color: transparent;
     }
-    /* Reserve the same slot for both pets so changing preferences never moves the controls. */
+    /* Both forms share the same button, so transforming never moves the pause tag. */
     .hud-stage {
       position: relative;
       display: flex;
       flex: none;
       flex-direction: column;
       align-items: center;
-      width: min(384px, calc(100vw - 24px));
+      width: min(108px, calc(100vw - 24px));
       gap: 10px;
     }
     .hud-pet {
       position: relative;
       display: block;
       width: 100%;
-      aspect-ratio: 336 / 168;
+      aspect-ratio: 1;
       overflow: visible;
       border-radius: 28px;
       color: rgb(var(--hud-tint));
@@ -324,12 +324,7 @@
     .hud-pet .hud-dot[data-pet="sheep"] { height: min(164px, 100%); width: auto; }
     .hud-pill.is-placed { top: 0; left: 0; bottom: auto; transform: none; animation: none; }
     .hud-pill .hud-pet { touch-action: none; cursor: grab; -webkit-user-select: none; }
-    .hud-pill.is-visible .hud-pet.is-spatial { pointer-events: auto; }
-    .hud-stage:has(.is-spatial) { width: min(146px, calc(100vw - 24px)); gap: 20px; }
-    .hud-stage:has(.is-spatial) :is(.hud-btn)::after { top: -11px; }
-    .hud-stage:has(.is-spatial)::before {
-      content: ""; position: absolute; height: 14px; bottom: 52px; border-left: 2px dotted #e6af54;
-    }
+    .hud-pill.is-visible .hud-pet:has([data-pet="dragon"]) { pointer-events: auto; }
     :host(.is-cruising) .hud-wave::before, :host(.is-cruising) .hud-dot * { animation: none !important; }
     :host(.is-cruising) .hud-frame .hud-wave::before { content: none; }
     :host(.is-lean) .hud-chains:not(.is-clashing) { --chain-rise: 0px; --chain-fall: 0px; }
@@ -337,18 +332,12 @@
     :host(.is-lean) .hud-scorch::before { content: none; }
     :host(.is-lean) .hud-wave::before { content: none !important; }
     .hud-stage:has([data-pet="sheep"]) { width: min(154px, calc(100vw - 24px)); }
-    .hud-pet.is-spatial { aspect-ratio: 148 / 112; }
-    .hud-pet:has([data-pet="sheep"]) { aspect-ratio: 1; }
-    .hud-pet.is-mirrored .hud-dot { scale: -1 1; }
-    .hud-pet.is-roaming::before {
-      content: ""; position: absolute; inset: 12% 21% 9%; border-radius: 50%;
-      border: 2px solid #b9813b; box-shadow: 0 3px 8px #0c0a1544, inset 0 0 0 3px #1e1e29, inset 0 0 0 4px #ffda82;
-      background: radial-gradient(circle at 38% 28%, #754128, #29152a 65%);
-    }
-    .hud-pet.is-roaming .hud-dot { scale: .64; }
-    .hud-pet.is-roaming.is-mirrored .hud-dot { scale: -.64 .64; }
-    .hud-pet.is-roaming .pet-chain { opacity: 0; }
-    .hud-pet.is-spatial::after, .hud-pet:has([data-pet="sheep"])::after {
+    .hud-pet.is-roaming .ox-calf > :not(.ox-charm) { visibility: hidden; }
+    .hud-pet.is-roaming .ox-charm { transform-origin: 60px 95px; transform: translateY(-4px) scale(1.3); }
+    .hud-pet.is-unfurled .hud-dot { left: auto; height: auto; }
+    .hud-pet.is-unfurled.is-mirrored .hud-dot { left: 0; right: auto; scale: -1 1; }
+    .hud-pet.is-unfurled .pet-chain { opacity: 0; }
+    .hud-pet:has([data-pet="sheep"])::after {
       content: ""; position: absolute; left: calc(50% + 13px); bottom: -2px; width: 16px; height: 10px;
       background: radial-gradient(circle, #ffd58b 1px, transparent 1.2px) 0 0/5px 5px #212539;
       border: 2px solid #212539; border-radius: 5px; box-shadow: 0 0 0 1px #b48143;
@@ -360,9 +349,7 @@
     .hud-pill.is-dragging ~ .hud-chains * { animation-play-state: paused; }
     .hud-pill.is-dragging ~ :is(.hud-chains) { opacity: .18; }
     .hud-pill.is-dragging .dragon-charge { opacity: 0 !important; }
-    .hud-pill.is-visible .hud-pet .hud-dot[data-pet="sheep"] *,
-    .hud-pill.is-visible .hud-pet .hud-dot :is(.dragon-face, .dragon-snout, .dragon-jaw, .dragon-throat,
-      .dragon-mane path, .dragon-antler, .dragon-ear) { pointer-events: visiblePainted; }
+    .hud-pill.is-visible .hud-pet .hud-dot[data-pet="sheep"] * { pointer-events: visiblePainted; }
     .hud-pet:hover .hud-dot { transform: translateY(-2px) rotate(-1.5deg); }
     .hud-pet:active .hud-dot { transform: translateY(0) scale(0.975); }
     .hud-pet:focus-visible {
@@ -724,6 +711,10 @@
     clearTimeout(feedbackTimer);
     feedbackTimer = null;
     petBtn?.classList.remove('is-petted', 'is-flipping');
+    if (petBtn?.classList.contains('is-unfurled')) {
+      petBtn.classList.remove('is-unfurled', 'is-mirrored');
+      petBtn.replaceChildren(faceEl);
+    }
   }
 
   // Keep the requested anchor per-document. A CDP preview may borrow a different lane.
@@ -746,7 +737,6 @@
       }
       pillEl.classList.add('is-placed');
       pillEl.style.translate=`${Math.round(x+d.left)}px ${Math.round(y+d.top)}px`;
-      return { x:x+d.left, y:y+d.top };
     }
     function restore() {
       if(!point || press) return;
@@ -758,8 +748,7 @@
       frame=0;
       if(!press?.moved) return;
       const d=press.d;
-      const at=place(d.x+press.dx,d.y+press.dy,d);
-      flight?.move(at.x-d.x,at.y-d.y);
+      place(d.x+press.dx,d.y+press.dy,d);
     }
     function down(e) {
       if(!e.isTrusted || press || !e.isPrimary || e.button!==0) return;
@@ -781,16 +770,15 @@
       e.stopPropagation();
       if(e.type==='pointermove' && !frame) frame=window.requestAnimationFrame(flush);
     }
-    function finish(e,quiet=false) {
+    function finish(e) {
       if(!press || (e && (!e.isTrusted || press.id!==e.pointerId))) return;
       if(e?.type==='pointerup') move(e);
       if(frame) window.cancelAnimationFrame(frame);
       flush();
-      const {id,moved}=press; press=null;
+      const {id}=press; press=null;
       if(e?.type!=='pointerup') suppress=true;
       try { petBtn.releasePointerCapture(id); } catch (_) {}
       pillEl.classList.remove('is-dragging');
-      if(!quiet && moved) flight?.dock();
       scheduleFadeOut();
     }
     function key(e) {
@@ -821,7 +809,7 @@
       fire.release(); flight?.dock();
     }
     function resize() {
-      finish(null,true); restore(); flight?.dock();
+      finish(); restore(); flight?.dock();
     }
     const blur=()=>{ finish(); chains.silence(); };
     petBtn.addEventListener('pointerdown',down);
@@ -833,15 +821,15 @@
     window.visualViewport?.addEventListener('resize',resize);
     window.visualViewport?.addEventListener('scroll',resize);
     const observer=window.ResizeObserver && new window.ResizeObserver(()=>{
-      if(!press && !borrowed && point) { restore(); if(!flight?.flying) flight?.dock(); }
+      if(!press && !borrowed && point) restore();
     });
     observer?.observe(pillEl);
-    return { swap, avoid, restore, cancel:()=>finish(null,true),
+    return { swap, avoid, restore, cancel:finish,
       blocked:e=>Boolean(press || (suppress && (e.detail>0 || e.pointerType))),
       get held(){ return !!press; }, get dragging(){ return !!press?.moved; },
       release(){ if(borrowed){ restore(); flight?.dock(); } },
       dispose(){
-        finish(null,true); observer?.disconnect();
+        finish(); observer?.disconnect();
         window.removeEventListener('blur',blur); window.removeEventListener('resize',resize);
         window.visualViewport?.removeEventListener('resize',resize); window.visualViewport?.removeEventListener('scroll',resize);
       }
@@ -849,29 +837,33 @@
   }
 
   function stopFlight() {
-    if(!flight) return;
-    flight.destroy(); flight=null;
-    petBtn.replaceChildren(faceEl);
+    flight?.destroy();
+    flight = null;
   }
 
-  function syncFlight(show) {
-    if(!show || petId!=='dragon') return stopFlight();
-    if(flight || !window.Path2D) return;
-    try {
-      petBtn.replaceChildren(pets.createHandle());
-      flight=globalThis.__cdpBridgeFlight?.mount(shadow,petBtn,faceEl);
-      if(!flight) petBtn.replaceChildren(faceEl);
-      positioning.restore();
-      if(point) flight?.dock();
-    } catch (_) { stopFlight(); petBtn.replaceChildren(faceEl); }
+  function transformDragon() {
+    if (flight) return flight.launch();
+    const adult = pets.createLongDragon();
+    if (window.Path2D) {
+      try { flight = globalThis.__cdpBridgeFlight?.mount(shadow, petBtn, adult); }
+      catch (_) { stopFlight(); }
+    }
+    if (flight) return flight.launch();
+
+    // Without canvas, show the full SVG for the same feedback window, without resizing the controls.
+    const { left, right } = petBtn.getBoundingClientRect();
+    const mirrored = right < 216 && window.innerWidth - left > right;
+    adult.style.width = `${Math.min(216, mirrored ? window.innerWidth - left : right)}px`;
+    petBtn.classList.toggle('is-mirrored', mirrored);
+    petBtn.classList.add('is-unfurled');
+    petBtn.replaceChildren(adult);
   }
 
   function syncPets() {
     const hidden = document.visibilityState !== 'visible';
     const dormant = hidden || reducedMotion?.matches || isPaused || pausePending || hudDisabled || !pillEl?.classList.contains('is-visible');
     for (const el of [pillEl, frameEl, spotlightEl]) el?.classList.toggle('is-dormant', hidden || isPaused || pausePending);
-    if (dormant) { resetFeedback(); positioning?.cancel(); }
-    syncFlight(!dormant);
+    if (dormant) { resetFeedback(); positioning?.cancel(); stopFlight(); }
     if (positioning?.dragging) return;
     if (dormant || petId !== 'dragon') fire.stop();
   }
@@ -879,12 +871,12 @@
   function updatePet() {
     if (!petBtn) return;
     const sheep = petId === 'sheep';
-    petBtn.setAttribute('aria-label', sheep ? '摸摸瑞羊' : '业火铁链金龙（三爪）');
+    petBtn.setAttribute('aria-label', sheep ? '摸摸瑞羊' : '小金牛');
     const guide = '按住拖动或用方向键移动，右键换边。';
-    petBtn.setAttribute('title', '按住拖动 · 方向键微移 · 右键换边');
+    petBtn.setAttribute('title', (sheep ? '' : '点击化龙 · ') + '按住拖动 · 方向键微移 · 右键换边');
     petBtn.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown ArrowLeft ArrowRight');
     petBtn.setAttribute('aria-description', guide + (sheep ? '点击或按 Enter 唤三阳开泰，再点踏云腾跃；不会暂停或恢复 AI。' :
-      '点击或按 Enter 触发喷火、锁链和穿屏特效。焦化会恢复，不会暂停或恢复 AI。'));
+      '点击或按 Enter 变身赤瞳露齿的三爪长龙，触发喷火、锁链和穿屏特效，飞完变回小金牛。不会暂停或恢复 AI。'));
     faceEl = pets.createFace(petId);
     petBtn.replaceChildren(faceEl);
   }
@@ -897,6 +889,7 @@
     stopFlight();
     petId = next;
     updatePet();
+    positioning?.restore();
     syncPets();
   }
 
@@ -905,13 +898,13 @@
       if (positioning?.blocked(e)) return;
       if (document.visibilityState !== 'visible' || !pillEl.classList.contains('is-visible')) return;
       if (petBtn.classList.contains('is-flipping') || (petId === 'dragon' && !canAnimateDragon())) return;
-      if (feedbackTimer !== null && !isPaused && !pausePending && !reducedMotion?.matches) {
+      if ((feedbackTimer !== null || flight?.flying) && !isPaused && !pausePending && !reducedMotion?.matches) {
         petBtn.classList.add('is-flipping');
         fire.release();
         flight?.launch(true);
       } else if (petId === 'dragon') {
+        transformDragon();
         fire.breathe();
-        flight?.launch();
       }
       clearTimeout(feedbackTimer);
       petBtn.classList.add('is-petted');

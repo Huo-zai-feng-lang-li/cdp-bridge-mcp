@@ -27,6 +27,7 @@
     const x = (anchor.left + anchor.right)/2, y = (anchor.top + anchor.bottom)/2;
     const mirror = x < w*.34, below = y > h*.56;
     const sign = mirror ? -1 : 1;
+    const size = (anchor.right-anchor.left)/108;
     const room = mirror ? w-x : x;
     const scale = Math.min(clamp(Math.min(w/810,h/510), .35, 1.06), room/430);
     const span = Math.min(535, room-82*scale, 545*scale);
@@ -52,7 +53,8 @@
       const [a,b,z] = spline(points,t), k = 1/(1-z);
       return { x:w*(.5+(a-.5)*k), y:h*(.5+(b-.5)*k), z, k, t };
     }
-    return { at, scale, sign, below };
+    // Anchor the unfurl to the same mouth as the fire jet, not the centre of the head.
+    return { at, scale, sign, size, mouthX:x+sign*39*size, mouthY:y+15*size };
   }
 
   function texture(w,h,draw) {
@@ -251,7 +253,6 @@
     layer(-1,1,light);
   }
 
-  // Share sprite placement between the actual drawing and the dock crop.
   function sprites(bone,scale,near,draw) {
     const front=bone(near?.15:.255), hind=bone(near?.68:.75), k=near?1.08:.89;
     draw(front,near?"front":"farFront",80,13,100,90,front.r*k);
@@ -285,8 +286,8 @@
     return [incoming,outgoing].filter(strip=>strip.length>1);
   }
 
-  function paint(c,art,path,t,steps,roll,bones=spine(path,t,steps)) {
-    const {scale}=path, strips=ribbons(path,t,bones);
+  function paint(c,art,path,t,steps,roll) {
+    const {scale,sign,size}=path, bones=spine(path,t,steps), strips=ribbons(path,t,bones);
     const bone=u=>bones[Math.round(u*steps)];
     function draw(p,name,x,y,w,h,r) {
       if(p.z<0) return;
@@ -305,18 +306,21 @@
     const cuts=t>entry-.06 && t<exit+trail+.05 ? cloudCuts(strips) : null;
     if (cuts?.length) cloudPass(c,path,t,scale,cuts,0);
     const nose=bones[0];
-    if(nose.z>=0 && t>0 && t<1) {
+    if(nose.z>=0) {
+      // Ease from a level, outward-facing head to the route tangent and back.
+      const air=smooth(clamp(Math.min(t,1-t)/.04,0,1));
+      const yaw=air*Math.atan2(sign*Math.sin(nose.angle),sign*Math.cos(nose.angle));
+      const k=lerp(size,scale*nose.k*1.1,air);
       c.save(); c.translate(nose.x,nose.y);
-      c.rotate(nose.angle + roll);
-      const k=scale*nose.k*1.1;
-      c.scale(-k,Math.cos(nose.angle)<0?-k:k);
-      c.drawImage(art.head,-69,-61,146,105); c.restore();
+      c.rotate(yaw+roll); c.scale(-sign*k,Math.cos(yaw)<0?-k:k);
+      // The mouth is at (25,75) in the head texture.
+      c.drawImage(art.head,-64,-60,146,105); c.restore();
     }
     if (cuts?.length) cloudPass(c,path,t,scale,cuts,1);
     else {
       let x0=Infinity,x1=-Infinity,y0=Infinity,y1=-Infinity;
       for (const p of bones) {
-        const margin=scale*p.k*142;
+        const margin=Math.max(scale*p.k*142,p===nose?size*110:0);
         x0=Math.min(x0,p.x-margin); y0=Math.min(y0,p.y-margin);
         x1=Math.max(x1,p.x+margin); y1=Math.max(y1,p.y+margin);
       }
@@ -324,129 +328,107 @@
     }
   }
 
-  function dockBounds(path,bones=spine(path,0,52)) {
-    let x0=Infinity,x1=-Infinity,y0=Infinity,y1=-Infinity;
-    function include(x,y,r=0) {
-      x0=Math.min(x0,x-r); y0=Math.min(y0,y-r);
-      x1=Math.max(x1,x+r); y1=Math.max(y1,y+r);
-    }
-    for (let i=0;i<bones.length;i++) {
-      const p=bones[i], prev=bones[i-1]||p;
-      include(p.x,p.y,34*p.r+Math.hypot(p.x-prev.x,p.y-prev.y)+1);
-    }
-    function corners(p,name,x,y,w,h,r) {
-      const cos=Math.cos(p.angle)*r, sin=Math.sin(p.angle)*r;
-      for (const a of [x,x-w]) for (const b of [-y,h-y]) {
-        include(p.x+a*cos-path.sign*b*sin,p.y+a*sin+path.sign*b*cos);
-      }
-    }
-    const bone=u=>bones[Math.round(u*(bones.length-1))];
-    sprites(bone,path.scale,false,corners); sprites(bone,path.scale,true,corners);
-    const left=Math.floor(x0)-4, top=Math.floor(y0)-4;
-    return [left,top,Math.ceil(x1)+4-left,Math.ceil(y1)+4-top];
-  }
+  // The 1.65s fire jet is fixed to the button. Leave only after it fades.
+  const unfold=280, hold=1650, travel=4800, retract=200, duration=hold+travel+retract;
 
   function mount(shadow, pet, face) {
+    const host=shadow?.host;
+    if (!window.Path2D || !host?.classList || !shadow.appendChild || !pet?.classList || !pet.getBoundingClientRect) return null;
     const canvas=document.createElement("canvas");
-    const c=canvas.getContext?.("2d", { alpha:true });
-    if (!c || !window.Path2D) return null;
-    let art;
-    try { art=materials(face); } catch (_) { return null; }
+    let c, art;
+    try {
+      c=canvas.getContext?.("2d", { alpha:true });
+      if (!c) return null;
+      art=materials(face);
+    } catch (_) { return null; }
     canvas.className="hud-flight"; canvas.inert=true;
     canvas.setAttribute("aria-hidden","true");
-    canvas.style.cssText="position:fixed;pointer-events:none;z-index:2147483646;";
-    let path, frame=0, start=0, last=0, rollAt=-1, quality=52, slow=0;
-    let stopped=false, warmup=0, width=0, height=0, dirty=null;
-    const host=shadow.host;
-    function resolution(ceiling, box) {
-      const [x,y,w,h]=box || [0,0,width,height];
-      const ratio=Math.min(window.devicePixelRatio||1, box?2.5:1.25, Math.sqrt(ceiling/(w*h)));
-      Object.assign(canvas.style,{ left:`${x}px`, top:`${y}px`, width:`${w}px`, height:`${h}px` });
-      canvas.width=Math.max(1,Math.floor(w*ratio)); canvas.height=Math.max(1,Math.floor(h*ratio));
-      const sx=canvas.width/w, sy=canvas.height/h;
-      c.setTransform(sx,0,0,sy,-x*sx,-y*sy);
+    // Stack above the pearl during takeoff and landing without stealing its clicks.
+    canvas.style.cssText="position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
+    let path, frame=null, warmup=null, start=0, last=0, rollAt=-1, quality=52, slow=0;
+    let stopped=false, width=0, height=0, dirty=null;
+    function resolution(ceiling) {
+      const ratio=Math.min(window.devicePixelRatio||1,1.25,Math.sqrt(ceiling/(width*height)));
+      canvas.style.width=`${width}px`; canvas.style.height=`${height}px`;
+      canvas.width=Math.max(1,Math.floor(width*ratio)); canvas.height=Math.max(1,Math.floor(height*ratio));
+      c.setTransform(canvas.width/width,0,0,canvas.height/height,0,0);
       dirty=null;
     }
-    function cancel() {
-      if (frame) window.cancelAnimationFrame(frame);
-      if (warmup) window.cancelIdleCallback?.(warmup);
-      frame=warmup=0;
-    }
-    function destroy() {
+    function dock() {
       if (stopped) return;
-      stopped=true; cancel();
+      if (frame!==null) window.cancelAnimationFrame(frame);
+      if (warmup!==null) window.cancelIdleCallback?.(warmup);
+      frame=warmup=null;
       canvas.remove(); canvas.width=canvas.height=1;
       host.classList.remove("is-cruising","is-lean");
-      pet.classList.remove("is-spatial","is-roaming","is-mirrored");
+      pet.classList.remove("is-roaming","is-mirrored");
     }
-    function fallback() {
-      destroy(); pet.replaceChildren?.(face);
+    function destroy() {
+      dock(); stopped=true;
     }
-    function render(progress,roll=0,bones) {
-      if(dirty) c.clearRect(...dirty);
-      dirty=paint(c,art,path,progress,quality,roll,bones) || [0,0,width,height];
+    function render(elapsed,roll=0) {
+      if (dirty) c.clearRect(...dirty);
+      const progress=clamp((elapsed-hold)/travel,0,1);
+      const growth=lerp(.3,1,smooth(clamp(Math.min(elapsed/unfold,(duration-elapsed)/retract),0,1)));
+      // Contraction around a point inside the dirty bounds keeps every pixel inside them.
+      if (growth<1) {
+        c.save(); c.translate(path.mouthX,path.mouthY); c.scale(growth,growth);
+        c.translate(-path.mouthX,-path.mouthY);
+      }
+      dirty=paint(c,art,path,progress,quality,roll) || [0,0,width,height];
+      if (growth<1) c.restore();
     }
-    function place(flying) {
-      const rect=pet.getBoundingClientRect();
-      width=window.innerWidth; height=window.innerHeight;
-      if (!width || !height) { canvas.width=canvas.height=1; return false; }
-      canvas.style.translate="";
-      path=pathFor(width,height,rect);
-      pet.classList.toggle("is-mirrored",path.sign<0);
-      const bones=spine(path,0,quality);
-      resolution(1050000, flying ? null : dockBounds(path,bones));
-      render(0,0,bones);
-      return true;
-    }
-    function dock() {
-      if(stopped) return;
-      cancel(); rollAt=-1; quality=52;
-      pet.classList.remove("is-roaming");
-      host.classList.remove("is-cruising","is-lean");
-      try { place(false); } catch (_) { fallback(); }
-    }
-    function move(dx,dy) {
-      canvas.style.translate=`${dx}px ${dy}px`;
+    function rollAngle(now) {
+      if (rollAt<0) return 0;
+      // Finish a late roll before landing; never squeeze it into the final blink.
+      const span=Math.min(1000,start+hold+travel-rollAt);
+      if (span<300 || now-rollAt>=span) { rollAt=-1; return 0; }
+      return smooth(clamp((now-rollAt)/span,0,1))*tau;
     }
     function tick(now) {
-      if (!frame || stopped) return;
-      if (!canvas.isConnected || document.visibilityState!=="visible") return destroy();
+      if (frame===null || stopped) return;
+      if (!canvas.isConnected || document.visibilityState!=="visible") return dock();
       try {
         const elapsed=now-start;
-        if(elapsed>=5850) return dock();
-        // Keep 90 Hz native; skip alternate frames at 120/144 Hz. No docked rAF.
-        if(last && now-last<10) { frame=window.requestAnimationFrame(tick); return; }
-        if(last && now-last>25 && ++slow>=3 && quality>32) {
+        if (elapsed>=duration) return dock();
+        // Keep 90 Hz native; skip alternate frames at 120/144 Hz.
+        if (last && now-last<10) { frame=window.requestAnimationFrame(tick); return; }
+        if (last && now-last>25 && ++slow>=3 && quality>32) {
           quality-=10; slow=0;
           if (quality===32) { resolution(560000); host.classList.add("is-lean"); }
         }
-        const roll=rollAt<0 ? 0 : smooth(clamp((now-rollAt)/1000,0,1))*tau;
-        render(clamp(elapsed/5850,0,1),roll);
+        // A steady fire-breathing pose needs no repaint unless the user rolls it.
+        if (!dirty || last-start<unfold || elapsed>hold || rollAt>=0) {
+          render(elapsed,rollAngle(now));
+        }
         last=now; frame=window.requestAnimationFrame(tick);
-      } catch (_) { fallback(); }
+      } catch (_) { dock(); }
     }
     function warm() {
-      warmup=0;
-      if (!frame || !canvas.isConnected || document.visibilityState!=="visible") return;
-      try { puffs(); } catch (_) { fallback(); }
+      warmup=null;
+      if (frame===null || !canvas.isConnected || document.visibilityState!=="visible") return;
+      try { puffs(); } catch (_) { dock(); }
     }
     function launch(flip=false) {
-      if (stopped || !canvas.isConnected || document.visibilityState!=="visible") return;
-      if (frame) { if (flip) rollAt=performance.now(); return; }
+      if (stopped || host.isConnected===false || document.visibilityState!=="visible") return;
+      if (frame!==null) { if (flip) rollAt=performance.now(); return; }
       try {
-        if(!place(true)) return;
-        start=performance.now(); last=0; slow=0; rollAt=flip?start:-1;
+        width=window.innerWidth; height=window.innerHeight;
+        if (!width || !height) return;
+        path=pathFor(width,height,pet.getBoundingClientRect());
+        quality=52; last=slow=0;
+        resolution(1050000);
+        render(0);
+        shadow.appendChild(canvas);
+        pet.classList.toggle("is-mirrored",path.sign<0);
         pet.classList.add("is-roaming");
         host.classList.add("is-cruising");
+        start=performance.now(); rollAt=flip?start:-1;
         frame=window.requestAnimationFrame(tick);
         if (!puffArt && window.requestIdleCallback) warmup=window.requestIdleCallback(warm,{timeout:1200});
-      } catch (_) { fallback(); }
+      } catch (_) { dock(); }
     }
-    try {
-      shadow.appendChild(canvas); pet.classList.add("is-spatial"); dock();
-      if (stopped) return null;
-    } catch (_) { destroy(); return null; }
-    return { launch, dock, destroy, move, get flying() { return Boolean(frame); } };
+    return { launch, dock, destroy, get flying() { return frame!==null; } };
   }
   globalThis.__cdpBridgeFlight={ mount };
 })();

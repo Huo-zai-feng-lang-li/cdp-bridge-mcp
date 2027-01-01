@@ -93,22 +93,27 @@ test('pet radios render shared previews, migrate invalid values, save only petId
   }
 });
 
-test('popup renders the long silhouette and native focusable choices with the shared full-detail artwork', async () => {
+test('popup previews the idle ox calf and sheep at the same size with native focusable choices', async () => {
   const p = popup();
   await tick();
   const [dragon, sheep] = p.choices.map(radio => radio.icon);
-  assert.equal(dragon.viewBox, '0 0 336 168');
+  assert.equal(dragon.viewBox, '0 0 120 120');
   assert.equal(sheep.viewBox, '0 0 120 120');
   const classes = node => [node.class, ...node.children.flatMap(classes)];
   const parts = classes(dragon);
-  for (const name of ['dragon-claw', 'dragon-coil', 'dragon-flame', 'dragon-antler']) assert.ok(parts.includes(name));
-  assert.ok(parts.includes('dragon-lock') && parts.includes('dragon-fangs'));
+  assert.ok(parts.includes('dragon'));
+  for (const part of ['ox-calf', 'ox-head', 'ox-hooves', 'ox-tail', 'ox-horn', 'ox-charm', 'ox-muzzle']) assert.ok(parts.includes(part), part);
+  for (const part of ['dragon-cub', 'cub-head', 'cub-paws', 'cub-tail', 'cub-antler', 'cub-pearl', 'cub-whiskers', 'dragon-whiskers']) assert.ok(!parts.includes(part), part);
+  for (const part of ['dragon-coil', 'dragon-fangs']) assert.ok(!parts.includes(part), part);
   assert.ok(classes(sheep).includes('pet-sheep'));
-  assert.match(markup, /三爪.*喷火.*锁链.*穿屏.*焦化后自行恢复.*瑞羊.*三阳开泰/);
+  for (const text of ['小金牛（默认）', '变身', '三爪', '喷火、锁链和穿屏', '焦化后自行恢复', '瑞羊', '三阳开泰']) {
+    assert.ok(markup.includes(text), text);
+  }
   assert.doesNotMatch(markup, /双龙|分身|巡游|翻跟斗/);
   assert.match(markup, /label:has\(:focus-visible\).*outline:3px/);
   assert.match(markup, /max-height:600px/);
-  assert.match(markup, /hud-dot\[data-pet="dragon"\][^}]+width:76px/);
+  assert.match(markup, /[.]choices [.]hud-dot[{][^}]*width:44px;height:42px/);
+  assert.doesNotMatch(markup, /[.]choices [.]hud-dot\[data-pet=[^}]+width:/);
 });
 
 test('legacy pet preferences select the auspicious sheep; trusted sound toggles persist separately', async () => {
