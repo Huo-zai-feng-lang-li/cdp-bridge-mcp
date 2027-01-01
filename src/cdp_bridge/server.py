@@ -652,13 +652,31 @@ NAVIGATE_READY_SECONDS = 10.0
 
 def _probe_nav_ready(d, session_id, remaining, token):
     budget = max(0.1, min(2.0, remaining))
+    expression = """(() => {
+        const info = {href: location.href, ready: document.readyState};
+        try {
+            const nav = performance.getEntriesByType('navigation')[0];
+            if (nav) { info.nav_url = nav.name; info.http_status = nav.responseStatus; }
+        } catch {}
+        return info;
+    })()"""
     res = _extension_command(d, {
         "cmd": "cdp", "method": "Runtime.evaluate",
-        "params": {"expression": "({href: location.href, ready: document.readyState})", "returnByValue": True},
+        "params": {"expression": expression, "returnByValue": True},
     }, session_id, budget, token)
     inner = res.get("result") if isinstance(res, dict) else None
     info = inner.get("value") if isinstance(inner, dict) else None
     return info if isinstance(info, dict) else {}
+
+
+def _navigation_http_status(info, base_url):
+    # On reload or a fragment-only change, a ready probe can still see the old document.
+    if not base_url or _same_nav_url(base_url, info["href"].partition("#")[0]):
+        return None
+    code = info.get("http_status")
+    if info.get("nav_url") == info["href"] and type(code) is int and 100 <= code <= 599:
+        return code
+    return None
 
 
 def _wait_navigation_ready(d, session_id, base_url, url, token):
@@ -674,7 +692,7 @@ def _wait_navigation_ready(d, session_id, base_url, url, token):
             current_url = info.get("href")
             last_error = None
             if _same_nav_url(current_url, expected) and info.get("ready") in ("interactive", "complete"):
-                return None
+                return info
         except Exception as exc:
             last_error = (str(exc) or type(exc).__name__)[:200]
         time.sleep(min(0.15, max(0.01, deadline - time.monotonic())))
@@ -688,6 +706,8 @@ def _wait_navigation_ready(d, session_id, base_url, url, token):
 async def browser_navigate(url: str, tab_id: str = "") -> str:
     """Navigate the active tab or a specified tab to a URL.
 
+    Success means the document is ready, not necessarily HTTP 2xx. http_status is null when unknown.
+
     Args:
         url: http(s) URL to navigate to. Returns success only after the target URL commits and is ready.
         tab_id: Optional tab ID to navigate. Uses active tab if empty.
@@ -698,20 +718,25 @@ async def browser_navigate(url: str, tab_id: str = "") -> str:
         return invalid
     def _run(d, sessions, token):
         session_id, session = _select_tab(d, sessions, token, tab_id)
+        base_url = session.get("url")
         # A lost reply does not mean navigation failed. Choose the transport before sending.
+        legacy = session.get("type") == "http"
         try:
-            if session.get("type") == "http":
+            if legacy:
                 result = _driver_data(d.jump(url, timeout=10, token=token, session_id=session_id))
             else:
                 cmd = {"cmd": "tabs", "method": "navigate", "url": url}
                 result = _extension_command(d, cmd, session_id, 10, token)
         except Exception as exc:
             return _error_json(exc, tab_id=session_id)
-        not_ready = _wait_navigation_ready(d, session_id, session.get("url"), url, token)
-        if not_ready:
-            return not_ready
+        ready = _wait_navigation_ready(d, session_id, base_url, url, token)
+        if isinstance(ready, str):
+            return ready
+        if not legacy or (isinstance(result, dict) and "url" in result):
+            result = {**result, "url": ready["href"]}
         return json.dumps({
-            "status": "success", "msg": f"Navigated tab {session_id} to {url}",
+            "status": "success", "msg": f"Navigated tab {session_id} to {ready['href']}",
+            "http_status": _navigation_http_status(ready, base_url),
             "tab_id": session_id, "data": result,
         }, ensure_ascii=False)
     return await _run_tool(_run)

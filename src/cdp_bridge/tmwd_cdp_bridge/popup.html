@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <style>
 *{box-sizing:border-box}
-html,body{width:420px;margin:0;overflow:hidden;}
+html,body{width:420px;margin:0;max-height:600px;overflow:hidden;}
 body{display:flex;padding:14px;background:#f6f7f9;color:#182033;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
-.shell{display:flex;flex:1;min-height:0;flex-direction:column;border:1px solid rgba(18,24,38,.08);border-radius:14px;background:#fff;box-shadow:0 10px 28px rgba(18,24,38,.10);overflow:hidden;}
-.header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 14px 12px;border-bottom:1px solid rgba(18,24,38,.07);}
+.shell{display:flex;flex:1;min-width:0;min-height:0;max-height:572px;flex-direction:column;border:1px solid rgba(18,24,38,.08);border-radius:14px;background:#fff;box-shadow:0 10px 28px rgba(18,24,38,.10);overflow-x:hidden;overflow-y:auto;}
+.header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 14px 6px;border-bottom:1px solid rgba(18,24,38,.07);}
 .title{display:flex;align-items:center;gap:9px;min-width:0;}
 .icon{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;background:#eef8f3;color:#168456;font-weight:700;}
 h1{margin:0;font-size:14px;line-height:1.2;font-weight:650;}
@@ -17,20 +17,40 @@ button:hover{background:#263047;box-shadow:0 6px 14px rgba(18,24,38,.16)}
 button:active{transform:translateY(1px);box-shadow:none}
 button:focus-visible{outline:3px solid #2563eb;outline-offset:2px}
 button:disabled{opacity:.65;cursor:wait}
-.takeover{display:grid;grid-template-columns:1fr auto;align-items:center;gap:6px 12px;padding:12px 14px;border-bottom:1px solid rgba(18,24,38,.07)}
+.takeover{display:grid;grid-template-columns:1fr auto;align-items:center;gap:6px 12px;padding:8px 14px;border-bottom:1px solid rgba(18,24,38,.07)}
 .takeover h2{margin:0;font-size:13px}
 .takeover p{margin:0;grid-column:1/-1;color:#495768;font-size:12px}
 #pauseState{color:#495768;font-size:12px}
 #togglePause{min-height:44px;min-width:84px;font-size:13px}
 #togglePause.paused{background:#fbbf24;color:#182033}
-.status{display:flex;align-items:center;gap:10px;padding:9px 14px;color:#5f6b7a;font-size:12px;background:#fbfcfd;}
+.status{display:flex;align-items:center;gap:10px;padding:6px 14px;color:#5f6b7a;font-size:12px;background:#fbfcfd;}
 .dot{width:7px;height:7px;border-radius:50%;background:#18a058;box-shadow:0 0 0 3px rgba(24,160,88,.12);}
 .status-left{display:flex;align-items:center;gap:8px;min-width:0;}
-.config{display:grid;grid-template-columns:1fr 92px;gap:8px;padding:12px 14px;border-bottom:1px solid rgba(18,24,38,.07);background:#fbfcfd;}
+.config{display:grid;grid-template-columns:1fr 92px;gap:6px;padding:5px 14px;border-bottom:1px solid rgba(18,24,38,.07);background:#fbfcfd;}
 .config label{display:block;color:#5f6b7a;font-size:11px;margin-bottom:3px;}
 .config input{width:100%;height:28px;border:1px solid rgba(18,24,38,.14);border-radius:7px;padding:0 8px;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
 .config .full{grid-column:1 / -1;}
 .preview{grid-column:1 / -1;color:#6b7280;font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;}
+.shell > *{flex:none}
+.pets{margin:0;min-width:0;border:0;padding:6px 14px 7px;border-bottom:1px solid rgba(18,24,38,.07)}
+.pets legend{float:left;padding:0;margin-bottom:6px;font-weight:650}
+.sound{float:right;display:flex;align-items:center;gap:6px;font-size:12px;color:#495768;cursor:pointer}
+.sound input{width:16px;height:16px;margin:0;accent-color:#905107}
+.sound:has(:focus-visible){outline:2px solid #2563eb;outline-offset:3px;border-radius:3px}
+.choices{clear:both;display:grid;grid-template-columns:1.25fr 1fr;gap:8px}
+.choices label{display:flex;align-items:center;gap:4px;padding:2px 6px;min-height:48px;border-radius:10px;border:1px solid #ced5df;cursor:pointer;font-weight:600}
+.choices .hud-dot[data-pet="dragon"]{width:76px;height:38px}
+.choices label:has([value="dragon"]){font-size:12px}
+.choices input{margin:0;accent-color:#905107}
+.choices label:hover{background:#f6f7f9}
+.choices label:has(:checked){border-color:#ab6107;background:#fff6df;color:#663304;box-shadow:inset 0 0 0 1px #ab6107}
+.choices label:has(:focus-visible){outline:3px solid #2563eb;outline-offset:2px}
+.choices .hud-dot{width:44px;height:42px;pointer-events:none}
+.choices .pet-chain{display:none}
+.pets p{margin:4px 0 0;color:#495768;font-size:12px;line-height:1.38}
+.pets p::first-line{color:#72431b;font-weight:600}
+.preview{overflow-wrap:anywhere}
+@media (prefers-reduced-motion: reduce){button{transition:none}}
 </style>
 </head>
 <body>
@@ -40,7 +60,7 @@ button:disabled{opacity:.65;cursor:wait}
       <div class="icon">C</div>
       <div>
         <h1>CDP Bridge</h1>
-        <div class="subtitle">Bridge connection settings</div>
+        <div class="subtitle">连接与操作偏好</div>
       </div>
     </div>
   </div>
@@ -52,6 +72,15 @@ button:disabled{opacity:.65;cursor:wait}
     <button id="togglePause" type="button" aria-describedby="pauseHint" disabled>暂停 AI</button>
     <p id="pauseHint">暂停仅阻止后续操作，不撤销已开始的操作。AI 仍可观察页面。</p>
   </section>
+  <fieldset class="pets" id="pets" aria-describedby="petHint" disabled>
+    <legend>操作宠物</legend>
+    <label class="sound"><input type="checkbox" id="chainSound" checked>铁链声 · 仅当前焦点页</label>
+    <div class="choices">
+      <label><input type="radio" name="petId" value="dragon" checked>3D 游龙（默认）</label>
+      <label><input type="radio" name="petId" value="sheep">瑞羊</label>
+    </div>
+    <p id="petHint">按住拖动 · 方向键微移 · 右键换边<br>点三爪金龙触发喷火、锁链和穿屏特效，焦化后自行恢复。摸瑞羊迎三阳开泰。</p>
+  </fieldset>
   <div class="config">
     <div><label>Bridge Host</label><input id="bridgeHost" placeholder="127.0.0.1"></div>
     <div><label>Port</label><input id="bridgePort" type="number" min="1" max="65535" placeholder="optional"></div>
@@ -70,6 +99,7 @@ button:disabled{opacity:.65;cursor:wait}
     <div class="status-left"><span class="dot"></span><span id="state">Ready</span></div>
   </div>
 </div>
+<script src="pets.js"></script>
 <script src="popup.js"></script>
 </body>
 </html>

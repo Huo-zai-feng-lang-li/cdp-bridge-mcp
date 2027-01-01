@@ -108,6 +108,158 @@ function harness(options = {}) {
   return { context, calls, chrome, sockets };
 }
 
+// Execute the actual injected function in a separate realm. Only CDP can compile from
+// outside a context that forbids string code generation, just as on a strict CSP page.
+function pageHarness(csp = false, options = {}) {
+  const page = vm.createContext({ count: 0 }, { codeGeneration: { strings: !csp } });
+  vm.runInContext('globalThis.window = globalThis; globalThis.document = {}; class NodeList {} class HTMLCollection {}', page);
+  let enabled = false;
+  const h = harness({
+    executeResult: async ({ func, args }) => {
+      const injected = vm.runInContext('(' + func.toString() + ')', page);
+      return [{ result: await injected(...args) }];
+    },
+    sendResult: async (_, method, params) => {
+      if (method === 'Runtime.enable') { enabled = true; return {}; }
+      const compile = method === 'Runtime.compileScript';
+      if (compile) {
+        assert.equal(enabled, true);
+        assert.equal(params.persistScript, false);
+      } else assert.equal(method, 'Runtime.evaluate');
+      try {
+        const script = new vm.Script(params.expression);
+        if (compile) return {};
+        return { result: { value: await script.runInContext(page) } };
+      } catch (e) {
+        return { exceptionDetails: { exception: { className: e.name, description: e.stack } } };
+      }
+    },
+    ...options
+  });
+  return { ...h, readCount: () => vm.runInContext('window.count', page) };
+}
+
+for (const [name, message, failure] of [
+  ['EvalError', 'validation failed'],
+  ['Error', 'Content Security Policy blocked a form'],
+  ['Error', 'unsafe-eval blocked'],
+  ['Error', 'Refused to evaluate a field'],
+  ['Error', 'ordinary runtime failure'],
+  ['SyntaxError', 'Illegal return statement'],
+  ['SyntaxError', 'await rejected', 'Promise.reject(new SyntaxError("await rejected"))'],
+  ['EvalError', 'async failure', 'await Promise.reject(new EvalError("async failure"))'],
+  ['EvalError', 'serialization failed', '({ toJSON() { throw new EvalError("serialization failed"); } })']
+]) {
+  test(`single and batch execute JS once on ${name}: ${message}`, async () => {
+    const code = 'window.count++; ' + (failure || `throw new ${name}(${JSON.stringify(message)})`);
+    for (const batch of [false, true]) {
+      const h = pageHarness();
+      let error;
+      if (batch) {
+        const res = await h.context.handleBatch({ tabId: 2, commands: [{ cmd: 'execute_js', code }] }, {});
+        assert.equal(res.results[0].ok, false);
+        error = res.results[0].error;
+      } else {
+        const sent = [];
+        await h.context.handleWsExec({ tabId: 2, id: 'single', code }, { readyState: 1, send: s => sent.push(JSON.parse(s)) });
+        assert.equal(sent.at(-1).type, 'error');
+        error = sent.at(-1).error;
+      }
+      assert.equal(h.readCount(), 1);
+      assert.equal(error.name, name);
+      assert.equal(error.message, message);
+      assert.ok(error.stack.includes(message));
+      assert.equal(h.calls.attach.length, 0);
+    }
+  });
+}
+
+test('an ambiguous CSP-like transport failure after delivery must not replay JS', async () => {
+  const h = pageHarness();
+  const deliver = h.chrome.scripting.executeScript;
+  h.chrome.scripting.executeScript = async details => {
+    await deliver(details);
+    throw new Error('Refused to evaluate: unsafe-eval blocked');
+  };
+  const result = await h.context.executeJsInTab(2, 'window.count++');
+  assert.equal(result.ok, false);
+  assert.match(result.error.message, /unsafe-eval/);
+  assert.equal(h.readCount(), 1);
+  assert.equal(h.calls.attach.length, 0);
+});
+
+test('page evaluation preserves normal globals, Promise values and serialized elements', async () => {
+  const h = pageHarness();
+  const result = await h.context.executeJsInTab(2, [
+    'window.run = () => ++window.count; window.wrap = 7;',
+    'Promise.resolve({ count: run(), value: wrap, node: { nodeType: 1, outerHTML: "<p></p>" } })'
+  ].join('\n'));
+  assert.equal(result.ok, true);
+  assert.deepEqual({ ...result.data }, { count: 1, value: 7, node: '<p></p>' });
+  assert.equal(h.readCount(), 1);
+  assert.equal(h.calls.attach.length, 0);
+});
+
+test('pause or batch expiry during CSP compilation prevents any execution', async () => {
+  for (const pause of [true, false]) {
+    const h = pageHarness(true);
+    let now = 100;
+    h.context.Date = { now: () => now };
+    const send = h.chrome.debugger.sendCommand;
+    h.chrome.debugger.sendCommand = async (target, method, params) => {
+      const result = await send(target, method, params);
+      if (method === 'Runtime.compileScript') {
+        if (pause) await h.context.handleExtMessage({ cmd: 'hud_pause_set', paused: true }, { tab: { id: 2 } });
+        else now += 1000;
+      }
+      return result;
+    };
+    const batch = await h.context.handleBatch({ tabId: 2, budgetMs: 500,
+      commands: [{ cmd: 'execute_js', code: 'window.count++; return 1;' }] }, {});
+    const result = batch.results[0];
+    assert.equal(result.ok, false);
+    if (pause) assert.match(result.error, /paused/);
+    else assert.equal(result.error.name, 'TimeoutError');
+    assert.equal(h.readCount(), 0);
+    assert.deepEqual(h.calls.send.map(c => c.method), ['Runtime.enable', 'Runtime.compileScript']);
+    assert.equal(h.calls.detach.length, 1);
+  }
+});
+
+test('strict CSP executes a Promise exactly once through CDP', async () => {
+  const h = pageHarness(true);
+  const result = await h.context.executeJsInTab(2, 'Promise.resolve(++window.count)');
+  assert.equal(result.ok, true);
+  assert.equal(result.data, 1);
+  assert.equal(h.readCount(), 1);
+  assert.deepEqual(h.calls.send.map(c => c.method), ['Runtime.evaluate']);
+});
+
+test('strict CSP does not replay a runtime SyntaxError even when the script mentions return/await', async () => {
+  const h = pageHarness(true);
+  const code = 'window.count++; throw new SyntaxError("Illegal return statement after await")';
+  const result = await h.context.executeJsInTab(2, code);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.name, 'SyntaxError');
+  assert.match(result.error.message, /Illegal return statement after await/);
+  assert.equal(h.readCount(), 1);
+  assert.equal(h.calls.send.filter(c => c.method === 'Runtime.evaluate').length, 1);
+});
+
+test('top-level return, await and nested return preserve values with one execution on both paths', async () => {
+  for (const csp of [false, true]) {
+    for (const code of ['window.count++; return 7', 'window.count++;\nawait Promise.resolve(7)',
+      'window.count++; (() => { return 7 })()']) {
+      const h = pageHarness(csp);
+      const result = await h.context.executeJsInTab(2, code);
+      assert.equal(result.ok, true);
+      assert.equal(result.data, 7);
+      assert.equal(h.readCount(), 1);
+      assert.equal(h.calls.send.filter(c => c.method === 'Runtime.evaluate').length, csp ? 1 : 0);
+    }
+  }
+});
+
 test('captureScreenshot targets the requested tab and preserves PNG params', async () => {
   const h = harness({ tabs: [{ id: 2, active: false }], sendResult: () => ({ data: 'png-data' }) });
   const result = await h.context.handleCDP({
@@ -159,10 +311,7 @@ test('batch execute_js uses the shared MAIN-world chain and preserves Promise re
 });
 
 test('single and batch JS share the CSP CDP fallback without replaying the page script', async () => {
-  const make = () => harness({
-    executeResult: async () => { throw new Error('Refused to evaluate string as JavaScript because unsafe-eval is not allowed'); },
-    sendResult: async () => ({ result: { value: 4 } })
-  });
+  const make = () => pageHarness(true);
   const batchHarness = make();
   const batch = await batchHarness.context.handleBatch({
     tabId: 2, commands: [{ cmd: 'js', code: 'Promise.resolve(4)' }]
@@ -172,19 +321,17 @@ test('single and batch JS share the CSP CDP fallback without replaying the page 
   await singleHarness.context.handleWsExec({ id: 'single', tabId: 2, code: 'Promise.resolve(4)' }, socket);
   const single = JSON.parse(socket.sent.find(value => JSON.parse(value).type === 'result'));
   assert.equal(batch.results[0].data, single.result);
+  assert.equal(single.result, 4);
   assert.equal(batchHarness.calls.send[0].method, 'Runtime.evaluate');
   assert.equal(singleHarness.calls.send[0].method, 'Runtime.evaluate');
 });
 
 test('batch detaches a prior same-tab CDP session before JS CSP fallback', async () => {
-  const h = harness({
-    executeResult: async () => { throw new Error('unsafe-eval blocked'); },
-    sendResult: async () => ({ result: { value: 4 } })
-  });
+  const h = pageHarness(true);
   const result = await h.context.handleBatch({
     tabId: 2,
     commands: [
-      { cmd: 'cdp', method: 'Runtime.evaluate', params: {} },
+      { cmd: 'cdp', method: 'Runtime.evaluate', params: { expression: '4' } },
       { cmd: 'js', code: 'Promise.resolve(4)' }
     ]
   }, {});
@@ -457,13 +604,11 @@ test('autoReturnBody preserves side effects after single-line await and returns 
 
 test('CSP fallback never uses eval and retries return/await via async wrapper without replaying runtime errors', async () => {
   const sentExpressions = [];
-  const h = harness({
-    executeResult: async () => {
-      return [{ result: { ok: false, csp: true, error: { name: 'EvalError', message: 'Refused to evaluate string' } } }];
-    },
+  const h = pageHarness(true, {
     sendResult: async (target, method, params) => {
+      if (method === 'Runtime.enable') return {};
       sentExpressions.push(params.expression);
-      if (sentExpressions.length === 1) {
+      if (method === 'Runtime.compileScript') {
         return { exceptionDetails: { text: 'Uncaught SyntaxError: Illegal return statement', exception: { className: 'SyntaxError', description: 'SyntaxError: Illegal return statement' } } };
       }
       return { result: { value: 'ok-after-wrap' } };
@@ -472,21 +617,19 @@ test('CSP fallback never uses eval and retries return/await via async wrapper wi
   const res = await h.context.handleBatch({ tabId: 2, commands: [{ cmd: 'js', code: 'await Promise.resolve(1); return 2;' }] }, {});
   assert.equal(res.results[0].ok, true);
   assert.equal(res.results[0].data, 'ok-after-wrap');
+  assert.deepEqual(h.calls.send.map(c => c.method), ['Runtime.enable', 'Runtime.compileScript', 'Runtime.evaluate']);
   assert.equal(sentExpressions.length, 2);
   assert.equal(sentExpressions[0].includes('eval('), false);
   assert.equal(sentExpressions[1].includes('eval('), false);
   assert.equal(sentExpressions[1].startsWith('(async () => {'), true);
 
-  const nonReplay = [];
-  const h2 = harness({
-    executeResult: async () => [{ result: { ok: false, csp: true, error: { name: 'EvalError', message: 'unsafe-eval' } } }],
-    sendResult: async (t, m, p) => {
-      nonReplay.push(p.expression);
-      return { exceptionDetails: { exception: { className: 'Error', description: 'Error: user runtime failure' } } };
-    }
-  });
-  const r2 = await h2.context.handleBatch({ tabId: 2, commands: [{ cmd: 'js', code: 'sideEffect(); return 1;' }] }, {});
+  const h2 = pageHarness(true);
+  const code = 'window.count++; throw new Error("user runtime failure"); return 1;';
+  const r2 = await h2.context.handleBatch({ tabId: 2, commands: [{ cmd: 'js', code }] }, {});
   assert.equal(r2.results[0].ok, false);
+  assert.match(r2.results[0].error.message, /user runtime failure/);
+  assert.equal(h2.readCount(), 1);
+  const nonReplay = h2.calls.send.filter(c => c.method === 'Runtime.evaluate');
   assert.equal(nonReplay.length, 1);
 });
 
@@ -584,6 +727,84 @@ test('disable_dialogs captures console.error, keeps console passthrough, tracks 
   assert.equal(logs[0].message, 'e-10');
 });
 
+
+test('a browser-wide lease only grants one focused top-level tab an impact', async () => {
+  const tabs = [1,2,3].map(id=>({ id, windowId:id, active:true }));
+  const h = harness({ tabs });
+  h.chrome.runtime.id = 'bridge';
+  let focus = 1, now = 1000;
+  h.context.Date = { now: () => now };
+  h.chrome.windows.get = async id => ({ focused: id===focus });
+  h.chrome.tabs.query = async ({ windowId }) => tabs.filter(t=>t.windowId===windowId);
+  const ask = (tab,frameId=0) => new Promise(resolve=>h.chrome.runtime.onMessage.listener(
+    { cmd:'hud_chain_sound' }, { tab, id:'bridge',frameId }, resolve));
+  const one = await Promise.all([...tabs,tabs[0]].map(t=>ask(t)));
+  assert.deepEqual(one.map(x=>x.ok),[true,false,false,false]);
+  focus = 2; now += 345;
+  assert.equal((await ask(tabs[1])).ok,false);
+  now += 220;
+  assert.equal((await ask(tabs[1],1)).ok,false);
+  assert.equal((await ask({...tabs[1],active:false})).ok,false);
+  assert.deepEqual((await Promise.all(tabs.map(t=>ask(t)))).map(x=>x.ok),[false,true,false]);
+  focus = 3; now += 580;
+  await h.context.handleExtMessage({cmd:'hud_pause_set',paused:true},{tab:tabs[2]});
+  assert.equal((await ask(tabs[2])).ok,false);
+  assert.equal((await h.context.handleExtMessage({cmd:'hud_chain_sound'},{})).ok,false);
+  assert.equal(h.calls.windowsUpdate.length+h.calls.tabsUpdate.length,0);
+});
+
+test('only trusted top-level patrol requests reach other windows first, then nearby tabs, with cooldown', async () => {
+  const tab = (id, windowId, index, active = false) => ({ id, windowId, active, index, url: 'https://example.org/' });
+  const tabs = [tab(1, 10, 4, true), tab(2, 10, 1), tab(3, 10, 3), tab(4, 10, 6), tab(5, 11, 0, true),
+    tab(6, 12, 0, true), tab(7, 13, 0, true), tab(8, 12, 1),
+    { ...tab(9, 14, 0, true), url: 'chrome://settings' },
+    { ...tab(10, 15, 0, true), url: 'https://chromewebstore.google.com/' },
+    { ...tab(11, 16, 0, true), discarded: true }, { ...tab(12, 17, 0, true), incognito: true }];
+  const h = harness({ tabs });
+  h.chrome.runtime.id = 'bridge';
+  const sender = { id: 'bridge', tab: tabs[0], frameId: 0 };
+  const msg = { cmd: 'hud_pet_patrol', direction: -1 };
+  const send = (payload, from = sender) => new Promise(resolve => h.chrome.runtime.onMessage.listener(payload, from, resolve));
+  await h.context.handleExtMessage({ cmd: 'hud_pause_set', paused: true }, { tab: tabs[5] });
+  const sent = [];
+  h.chrome.tabs.sendMessage = async (id, payload, options) => {
+    sent.push({ id, ...payload, ...options });
+    if (id === 5) throw new Error('no receiver');
+  };
+  for (const from of [{}, { id: 'bridge' }, { ...sender, id: 'other' }, { ...sender, frameId: 1 },
+    { ...sender, tab: tabs[5] }, { ...sender, tab: tabs[8] }]) {
+    assert.equal((await send(msg, from)).ok, false);
+  }
+  for (const bad of [{ ...msg, direction: '1' }, { ...msg, direction: 0 }, { ...msg, tabId: 7 }]) {
+    assert.equal((await send(bad)).ok, false);
+  }
+  assert.equal((await h.context.handleExtMessage(msg, sender)).ok, false); // the WS dispatcher has no patrol command
+  assert.equal(sent.length, 0);
+  assert.equal((await send(msg)).ok, true);
+  await send(msg);
+  assert.deepEqual(sent, [5, 7, 3].map(id => ({ id, type: 'cdp_bridge_pet_visit', direction: -1, frameId: 0 })));
+  assert.equal(h.calls.execute.length, 0);
+  assert.equal(h.calls.windowsUpdate.length + h.calls.tabsUpdate.length, 0);
+});
+
+test('patrol rechecks pause after async tab queries and ignores query failures', async () => {
+  for (const fails of [true, false]) {
+    let finish;
+    const h = harness({ query: tabs => new Promise((resolve, reject) => {
+      finish = () => fails ? reject(new Error('worker shutdown')) : resolve(tabs);
+    }) });
+    h.chrome.runtime.id = 'bridge';
+    const sender = { id: 'bridge', frameId: 0, tab: { id: 1, windowId: 10, url: 'https://example.org/' } };
+    const pending = h.context.relayPatrol({ cmd: 'hud_pet_patrol', direction: 1 }, sender);
+    if (!fails) await h.context.handleExtMessage({ cmd: 'hud_pause_set', paused: true }, sender);
+    let sent = 0;
+    h.chrome.tabs.sendMessage = async () => { sent++; };
+    finish();
+    await pending;
+    assert.equal(sent, 0);
+  }
+});
+
 test('a newly loaded HUD can recover only its own in-flight count without replaying actions', async () => {
   const h = harness();
   const snapshot = async id => (await h.context.handleExtMessage({ cmd: 'hud_pause_get' }, { tab: { id } })).data;
@@ -656,7 +877,7 @@ test('hud send without a receiver re-injects the content script and retries once
   for (const _ of [0, 1, 2]) await new Promise(resolve => setImmediate(resolve));
   const inject = h.calls.execute.filter(e => e.files);
   assert.equal(inject.length, 1);
-  assert.deepEqual([...inject[0].files].map(String), ['config.js', 'content.js']);
+  assert.deepEqual([...inject[0].files].map(String), ['config.js', 'pets.js', 'effects.js', 'content.js']);
   assert.equal(inject[0].target.tabId, 2);
   assert.deepEqual(sends.map(s => s.msg.phase), ['start', 'start', 'spotlight', 'end']);
 });
@@ -786,8 +1007,7 @@ test('expired semantic and batch work cannot execute after a busy debugger unloc
 });
 
 test('pause received while a JS fallback attaches blocks the pending write but still detaches', async () => {
-  const h = harness({
-    executeResult: async () => { throw new Error('unsafe-eval blocked'); },
+  const h = pageHarness(true, {
     attach: async () => h.context.handleExtMessage({ cmd: 'hud_pause_set', paused: true }, { tab: { id: 2 } })
   });
   const batch = await h.context.handleBatch({ tabId: 2, commands: [{ cmd: 'js', code: '1 + 2' }] }, {});

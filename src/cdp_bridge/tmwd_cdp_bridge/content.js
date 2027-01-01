@@ -10,14 +10,23 @@
   const QUIET_MS = 550;
   const FADE_OUT_MS = 2200;
   const SPOTLIGHT_MS = 780;
+  const PREVIEW_LIMIT_MS = 20000; // Lost receipt: 15 s background action budget + up to 5 s settle time.
   const RESULTS = { success: '操作已完成', error: '操作失败', unverified: '操作结果未确认' };
+  const pets = globalThis.__cdpBridgePets;
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const setTabMarker = createTabMarker();
+  const chains = createChainRig();
+  const fire = createBreath();
 
   let hostEl = null;
   let shadow = null;
   let frameEl = null;
   let pillEl = null;
-  let dotEl = null;
+  let petBtn = null;
+  let faceEl, flight, positioning, point = null;
+  let petId = pets.normalize();
+  let feedbackTimer = null;
+  let petVersion = 0;
   let labelEl = null;
   let toggleBtn = null;
   let spotlightEl = null;
@@ -39,6 +48,7 @@
   let busyAlert = false;
   let hideTimer = null;
   let spotlightTimer = null;
+  let awaitingReceipt = false;
 
   // Track intent before the first observe, without storing characters, values, or events.
   function installEditGuard() {
@@ -84,7 +94,6 @@
   function createTabMarker() {
     const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
     const frameMs = 150;
-    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
     let frame = -1, timer = null;
     let prefix = '';
     let observer, watchedHead;
@@ -215,10 +224,8 @@
         mask-image: linear-gradient(to right, transparent, black 14%, black 86%, transparent);
         animation: cdpSwell 3.2s cubic-bezier(0.45, 0.05, 0.35, 0.95) var(--phase) infinite;
       }
-      .hud-frame.is-working .hud-wave::after {
-        scale: -1 1;
-        animation-delay: calc(var(--phase) - 1.6s);
-      }
+      /* One crest per edge. Keep the second reflection still, not another four layers. */
+      .hud-frame.is-working .hud-wave::after { content: none; }
       @keyframes cdpSwell {
         from { opacity: 0; transform: translateX(-2%) scaleY(0.35); }
         18% { opacity: 1; }
@@ -232,170 +239,288 @@
     .hud-frame[data-outcome="error"] { --hud-edge: 244 63 94; }
     .hud-pill {
       --hud-tint: 110 231 183;
+      --pet-gold: #eac475;
       position: fixed;
-      top: 14px;
+      top: 10px;
       left: 50%;
       z-index: 2147483647;
-      display: inline-flex;
-      align-items: center;
-      gap: 12px;
+      display: flex;
+      align-items: flex-start;
+      gap: 14px;
+      direction: ltr;
       box-sizing: border-box;
-      width: 420px;
+      width: auto;
       max-width: calc(100vw - 16px);
-      padding: 5px 16px 5px 12px;
-      border-radius: 999px;
-      border: 1px solid rgb(var(--hud-tint) / 0.2);
-      background:
-        radial-gradient(180px 92px at 26px 50%, rgb(var(--hud-tint) / 0.12), transparent),
-        rgb(9 14 28 / 0.9);
+      padding: 0;
+      border: 0;
+      border-radius: 0;
+      background: none;
       color: #f8fafc;
       font: 500 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
       letter-spacing: 0.01em;
-      box-shadow: 0 14px 36px rgb(2 6 23 / 0.26), 0 2px 8px rgb(2 6 23 / 0.18),
-        inset 0 1px 0 rgb(255 255 255 / 0.07);
-      backdrop-filter: saturate(150%) blur(18px);
-      -webkit-backdrop-filter: saturate(150%) blur(18px);
       pointer-events: none;
       user-select: none;
       opacity: 0;
       visibility: hidden;
       transform: translateX(-50%);
-      transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s 0.22s,
-        border-color 0.25s ease;
+      transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s 0.22s;
     }
-    .hud-pill.is-bottom { top: auto; bottom: 14px; }
+    .hud-pill.is-bottom { top: auto; bottom: 10px; }
     .hud-pill.is-visible {
       opacity: 1;
       visibility: visible;
       transition-delay: 0s;
-      animation: cdpRise 0.4s cubic-bezier(0.22, 1, 0.36, 1);
-    }
-    @keyframes cdpRise {
-      from { opacity: 0; transform: translateX(-50%) translateY(-8px); }
     }
     @starting-style { .hud-pill.is-visible { opacity: 0; } }
     .hud-pill.is-working { --hud-tint: 147 197 253; }
-    .hud-pill.is-paused, .hud-pill[data-outcome="unverified"] {
-      --hud-tint: 252 211 77;
-      border-color: rgb(var(--hud-tint) / 0.32);
-    }
-    .hud-pill[data-outcome="error"] {
-      --hud-tint: 253 164 175;
-      border-color: rgb(var(--hud-tint) / 0.32);
-    }
-    .hud-dot {
-      position: relative;
-      display: grid;
-      place-items: center;
-      width: 32px;
-      height: 32px;
-      border-radius: 50%;
-      flex: 0 0 auto;
-      color: rgb(var(--hud-tint));
-      background: rgb(var(--hud-tint) / 0.1);
-      box-shadow: inset 0 0 0 1px rgb(var(--hud-tint) / 0.18);
-      transition: background-color 0.25s ease, box-shadow 0.25s ease, color 0.25s ease;
-    }
-    .hud-dot::before {
-      content: "";
-      width: 3px;
-      height: 14px;
-      border-radius: 3px;
-      background: currentColor;
-    }
-    .hud-pill:not(.is-paused)[data-outcome=""] .hud-dot::after {
-      content: "";
-      position: absolute;
-      inset: 0;
-      margin: auto;
-      width: 3px;
-      height: 9px;
-      border-radius: 3px;
-      box-shadow: -6px 0 currentColor, 6px 0 currentColor;
-    }
-    .hud-pill.is-working .hud-dot {
-      background: rgb(var(--hud-tint) / 0.16);
-      box-shadow: inset 0 0 0 1px rgb(var(--hud-tint) / 0.26), 0 0 16px rgb(var(--hud-tint) / 0.28);
-    }
-    .hud-pill.is-working .hud-dot::before { animation: cdpBeat 1.2s ease-in-out infinite; }
-    .hud-pill.is-working .hud-dot::after { animation: cdpBeat 1.2s ease-in-out -0.6s infinite; }
-    @keyframes cdpBeat { 50% { transform: scaleY(0.55); } }
-    .hud-pill[data-outcome="success"] .hud-dot::before {
-      width: 6px;
-      height: 12px;
-      background: none;
-      border: solid currentColor;
-      border-width: 0 2px 2px 0;
-      border-radius: 1px;
-      transform: translateY(-2px) rotate(45deg);
-    }
-    .hud-pill.is-paused .hud-dot::before {
-      width: 10px;
-      height: 14px;
-      border-radius: 1px;
-      background: linear-gradient(to right, currentColor 30%, transparent 30% 70%, currentColor 70%);
-    }
-    .hud-pill:is([data-outcome="error"], [data-outcome="unverified"]) .hud-dot::before {
-      width: 3px;
-      height: 14px;
-      background: linear-gradient(currentColor 62%, transparent 62% 76%, currentColor 76%);
-    }
-    .hud-label {
-      flex: 1 1 0;
-      min-width: 0;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      line-height: 1.45;
-    }
-    .hud-btn {
-      pointer-events: none;
+    .hud-pill.is-paused, .hud-pill[data-outcome="unverified"] { --hud-tint: 252 211 77; }
+    .hud-pill[data-outcome="error"] { --hud-tint: 253 164 175; }
+    .hud-pill button {
       appearance: none;
+      border: 0;
+      padding: 0;
+      margin: 0;
+      background: none;
+      color: inherit;
+      font: inherit;
+      cursor: pointer;
+      touch-action: manipulation;
+      pointer-events: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    /* Reserve the same slot for both pets so changing preferences never moves the controls. */
+    .hud-stage {
+      position: relative;
+      display: flex;
+      flex: none;
+      flex-direction: column;
+      align-items: center;
+      width: min(384px, calc(100vw - 24px));
+      gap: 10px;
+    }
+    .hud-pet {
+      position: relative;
+      display: block;
+      width: 100%;
+      aspect-ratio: 336 / 168;
+      overflow: visible;
+      border-radius: 28px;
+      color: rgb(var(--hud-tint));
+    }
+    .hud-pet .hud-dot {
+      position: absolute;
+      bottom: 0;
+      inset-inline: 0;
+      margin: auto;
+      display: block;
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+      pointer-events: none;
+      transition: transform 0.18s ease;
+      transform-box: view-box;
+      transform-origin: center;
+    }
+    .hud-pet .hud-dot[data-pet="sheep"] { height: min(164px, 100%); width: auto; }
+    .hud-pill.is-placed { top: 0; left: 0; bottom: auto; transform: none; animation: none; }
+    .hud-pill .hud-pet { touch-action: none; cursor: grab; -webkit-user-select: none; }
+    .hud-pill.is-visible .hud-pet.is-spatial { pointer-events: auto; }
+    .hud-stage:has(.is-spatial) { width: min(146px, calc(100vw - 24px)); gap: 20px; }
+    .hud-stage:has(.is-spatial) :is(.hud-btn)::after { top: -11px; }
+    .hud-stage:has(.is-spatial)::before {
+      content: ""; position: absolute; height: 14px; bottom: 52px; border-left: 2px dotted #e6af54;
+    }
+    :host(.is-cruising) .hud-wave::before, :host(.is-cruising) .hud-dot * { animation: none !important; }
+    :host(.is-cruising) .hud-frame .hud-wave::before { content: none; }
+    :host(.is-lean) .hud-chains:not(.is-clashing) { --chain-rise: 0px; --chain-fall: 0px; }
+    :host(.is-lean) .hud-scorch::before, :host(.is-lean) .fire-lick { animation: none; }
+    :host(.is-lean) .hud-scorch::before { content: none; }
+    :host(.is-lean) .hud-wave::before { content: none !important; }
+    .hud-stage:has([data-pet="sheep"]) { width: min(154px, calc(100vw - 24px)); }
+    .hud-pet.is-spatial { aspect-ratio: 148 / 112; }
+    .hud-pet:has([data-pet="sheep"]) { aspect-ratio: 1; }
+    .hud-pet.is-mirrored .hud-dot { scale: -1 1; }
+    .hud-pet.is-roaming::before {
+      content: ""; position: absolute; inset: 12% 21% 9%; border-radius: 50%;
+      border: 2px solid #b9813b; box-shadow: 0 3px 8px #0c0a1544, inset 0 0 0 3px #1e1e29, inset 0 0 0 4px #ffda82;
+      background: radial-gradient(circle at 38% 28%, #754128, #29152a 65%);
+    }
+    .hud-pet.is-roaming .hud-dot { scale: .64; }
+    .hud-pet.is-roaming.is-mirrored .hud-dot { scale: -.64 .64; }
+    .hud-pet.is-roaming .pet-chain { opacity: 0; }
+    .hud-pet.is-spatial::after, .hud-pet:has([data-pet="sheep"])::after {
+      content: ""; position: absolute; left: calc(50% + 13px); bottom: -2px; width: 16px; height: 10px;
+      background: radial-gradient(circle, #ffd58b 1px, transparent 1.2px) 0 0/5px 5px #212539;
+      border: 2px solid #212539; border-radius: 5px; box-shadow: 0 0 0 1px #b48143;
+    }
+    .hud-pill.is-dragging .hud-pet { cursor: grabbing; }
+    .hud-pill.is-dragging .hud-dot { transform: scale(.97); transition: none; }
+    .hud-pill.is-dragging :is(.hud-bubble) { border-color: #f1c675; }
+    .hud-pill.is-dragging *, .hud-pill.is-paused * { animation: none !important; transition: none !important; }
+    .hud-pill.is-dragging ~ .hud-chains * { animation-play-state: paused; }
+    .hud-pill.is-dragging ~ :is(.hud-chains) { opacity: .18; }
+    .hud-pill.is-dragging .dragon-charge { opacity: 0 !important; }
+    .hud-pill.is-visible .hud-pet .hud-dot[data-pet="sheep"] *,
+    .hud-pill.is-visible .hud-pet .hud-dot :is(.dragon-face, .dragon-snout, .dragon-jaw, .dragon-throat,
+      .dragon-mane path, .dragon-antler, .dragon-ear) { pointer-events: visiblePainted; }
+    .hud-pet:hover .hud-dot { transform: translateY(-2px) rotate(-1.5deg); }
+    .hud-pet:active .hud-dot { transform: translateY(0) scale(0.975); }
+    .hud-pet:focus-visible {
+      outline: 2px solid #0b1628;
+      outline-offset: 2px;
+      box-shadow: 0 0 0 2px #fff;
+    }
+    .hud-pill .hud-btn {
+      position: relative;
+      z-index: 2;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 6px;
       box-sizing: border-box;
-      white-space: nowrap;
-      border: 0;
-      border-block: 4px solid transparent;
+      min-width: 94px;
       min-height: 44px;
-      min-width: 72px;
-      padding: 0;
-      border-radius: 8px;
-      background: rgb(var(--hud-tint) / 0.14) padding-box;
-      box-shadow: inset 0 0 0 1px rgb(var(--hud-tint) / 0.24);
+      padding: 0 14px;
+      border: 1px solid rgb(var(--hud-tint) / 0.48);
+      border-radius: 15px;
+      background: linear-gradient(180deg, rgb(27 42 65 / 0.96), rgb(10 18 32 / 0.96));
+      --tag-shadow: 0 8px 18px rgb(2 6 23 / 0.28), inset 0 1px 0 rgb(255 255 255 / 0.14), 0 0 0 3px rgb(6 12 24 / 0.18);
+      box-shadow: var(--tag-shadow);
       color: #f8fafc;
-      font: inherit;
+      font-size: 13px;
       font-weight: 600;
-      cursor: pointer;
-      transition: background-color 0.15s ease, transform 0.12s ease;
-      flex: 0 0 80px;
+      line-height: 1.2;
+      white-space: nowrap;
+      transition: transform 0.12s ease, filter 0.12s ease, border-color 0.15s ease;
     }
     .hud-pill.is-visible .hud-btn { pointer-events: auto; }
     .hud-btn::before {
       content: "";
+      flex: none;
+      width: 3px;
+      height: 12px;
+      margin-right: 5px;
+      border-radius: 2px;
+      background: currentColor;
+      box-shadow: 7px 0 currentColor;
+    }
+    .hud-btn::after {
+      content: "";
+      position: absolute;
+      top: -10px;
+      left: 50%;
       width: 9px;
-      height: 11px;
-      background: linear-gradient(to right, currentColor 2px, transparent 2px 7px, currentColor 7px);
+      height: 9px;
+      transform: translateX(-50%);
+      pointer-events: none;
+      border: 2px solid var(--pet-gold);
+      border-radius: 50%;
+      background: #17253a;
+      box-shadow: 0 1px 2px rgb(2 6 23 / 0.45);
     }
-    @media (max-width: 160px) {
-      .hud-pill { padding: 4px; gap: 4px; }
-      .hud-dot { display: none; }
-    }
-    .hud-btn:hover { background-color: rgb(var(--hud-tint) / 0.22); }
-    .hud-btn:focus-visible { outline: 2px solid rgb(var(--hud-tint) / 0.85); outline-offset: 2px; }
-    .hud-btn[aria-disabled="true"] { cursor: wait; opacity: 0.75; }
-    .hud-btn:active { transform: scale(0.98); }
+    .hud-btn:hover { filter: brightness(1.08); }
+    .hud-btn:active { filter: brightness(0.97); transform: translateY(1px) scale(0.985); }
     .hud-pill.is-paused .hud-btn {
-      background-color: #fcd34d;
-      color: #182033;
+      border-color: rgb(255 255 255 / 0.36);
+      background: linear-gradient(180deg, #ffe39b, #f4c35e);
+      --tag-shadow: 0 9px 20px rgb(2 6 23 / 0.3), inset 0 1px 0 rgb(255 255 255 / 0.55), 0 0 18px rgb(250 204 91 / 0.22);
+      color: #253044;
+    }
+    .hud-btn:focus-visible {
+      outline: 2px solid #0b1628;
+      outline-offset: 2px;
+      box-shadow: 0 0 0 2px #fff, var(--tag-shadow);
     }
     .hud-pill.is-paused .hud-btn::before {
-      background: currentColor;
-      clip-path: polygon(0 0, 100% 50%, 0 100%);
+      width: 10px;
+      margin-right: 0;
+      box-shadow: none;
+      clip-path: polygon(8% 0, 100% 50%, 8% 100%);
     }
-    .hud-pill.is-paused .hud-btn:hover { background-color: #fde68a; }
+    .hud-pill.is-paused .hud-btn::after { background: #fff0c6; }
+    .hud-pill.is-paused .hud-btn:hover { filter: brightness(1.04); }
+    .hud-btn[aria-disabled="true"] { cursor: wait; filter: saturate(0.7) brightness(0.95); }
+    .hud-bubble {
+      position: relative;
+      flex: 0 1 200px;
+      box-sizing: border-box;
+      width: 200px;
+      min-width: 0;
+      margin-top: 42px;
+      padding: 8px 12px;
+      border: 1px solid rgb(var(--hud-tint) / 0.3);
+      border-radius: 15px;
+      background: rgb(11 19 34 / 0.94);
+      box-shadow: 0 10px 24px rgb(2 6 23 / 0.2), inset 0 1px 0 rgb(255 255 255 / 0.08);
+      background-color: rgb(11 19 34 / .97);
+      pointer-events: none;
+      transition: border-color 0.2s ease;
+    }
+    .hud-bubble::before {
+      content: "";
+      position: absolute;
+      top: 15px;
+      left: -8px;
+      width: 0;
+      height: 0;
+      border-style: solid;
+      border-width: 7px 8px 7px 0;
+      border-color: transparent rgb(11 19 34 / 0.94) transparent transparent;
+    }
+    .hud-pill.is-paused .hud-bubble, .hud-pill[data-outcome="unverified"] .hud-bubble { border-color: rgb(var(--hud-tint) / 0.46); }
+    .hud-pill[data-outcome="error"] .hud-bubble { border-color: rgb(var(--hud-tint) / 0.48); }
+    .hud-label {
+      display: -webkit-box;
+      min-width: 0;
+      overflow: hidden;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 3;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      text-overflow: ellipsis;
+      line-height: 1.45;
+    }
+    ${pets.css}
+    .is-dormant, .is-dormant *, .is-dormant *::before, .is-dormant *::after { animation: none !important; transition: none !important; }
+    .hud-pill.is-visible .hud-pet .hud-dot :is(.pet-ground, .pet-chain, .pet-hearts, .pet-hearts *, .pet-zzz, .pet-zzz *) { pointer-events: none; }
+    .hud-pill.is-working .pet-brows { opacity: 1; }
+    .hud-pill.is-paused .pet-eyes-open { opacity: 0; }
+    .hud-pill.is-paused .pet-eyes-closed { opacity: 1; }
+    .hud-pill.is-paused .pet-zzz { opacity: 1; }
+    .hud-pill[data-outcome="success"] .pet-eyes-open { opacity: 0; }
+    .hud-pill[data-outcome="success"] .pet-eyes-happy { opacity: 1; }
+    .hud-pill[data-outcome="success"] .pet-blush { opacity: 0.8; }
+    .hud-pill[data-outcome="success"] .pet-brows { opacity: 0; }
+    .hud-pill[data-outcome="error"] .pet-brows-worry, .hud-pill[data-outcome="unverified"] .pet-brows-worry { opacity: 1; }
+    .hud-pill[data-outcome="error"] .pet-mouth, .hud-pill[data-outcome="unverified"] .pet-mouth { opacity: 0; }
+    .hud-pill[data-outcome="error"] .pet-mouth-sad, .hud-pill[data-outcome="unverified"] .pet-mouth-sad { opacity: 1; }
+    .hud-pet.is-petted .pet-eyes-open, .hud-pet.is-petted .pet-eyes-closed { opacity: 0; }
+    .hud-pet.is-petted .pet-eyes-happy { opacity: 1; }
+    .hud-pet.is-petted .pet-brows, .hud-pet.is-petted .pet-brows-worry { opacity: 0; }
+    .hud-pet.is-petted .pet-mouth-sad { opacity: 0; }
+    .hud-pet.is-petted .pet-mouth { opacity: 1; }
+    .hud-pet.is-petted .pet-blush { opacity: 0.9; }
+    .hud-pet.is-petted .pet-heart { opacity: 1; }
+    .hud-pet.is-petted .pet-zzz { opacity: 0; }
+    @media (prefers-reduced-motion: no-preference) {
+      .hud-pill.is-working .pet-sheep { animation: petBreathe 2.8s ease-in-out infinite alternate; }
+      .hud-pill.is-working .pet-eyes-open { animation: petBlink 5.6s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+      .hud-pill.is-paused .pet-sheep { animation: petSleep 4.2s ease-in-out infinite alternate; }
+      .hud-pill.is-paused .pet-zzz { animation: petZzz 2.4s ease-in-out infinite; }
+      .hud-pet.is-petted .pet-zzz { animation: none; }
+      .hud-pet.is-petted .pet-heart { animation: petHeart 0.72s cubic-bezier(0.2, 0.8, 0.2, 1) both; transform-box: fill-box; transform-origin: center; }
+      .hud-pet.is-petted .pet-hearts g:last-child .pet-heart { animation-delay: -0.12s; }
+    }
+    @keyframes petBreathe { from { transform: scaleY(0.992); } to { transform: scaleY(1.016); } }
+    @keyframes petBlink { 0%, 91%, 97%, 100% { transform: scaleY(1); } 94% { transform: scaleY(0.1); } }
+    @keyframes petSleep { from { transform: scaleY(0.985) translateY(1px); } to { transform: scaleY(1.008); } }
+    @keyframes petZzz { 0%, 100% { opacity: 0.35; transform: translateY(1.5px); } 50% { opacity: 1; transform: translateY(-2.5px); } }
+    @keyframes petHeart { 0% { opacity: 0; transform: translateY(3px) scale(0.65); } 30% { opacity: 1; } 100% { opacity: 1; transform: translateY(-5px) scale(1); } }
+    @media (max-width: 620px) {
+      .hud-pill { flex-direction: column; align-items: center; gap: 12px; }
+      .hud-bubble { flex: 0 0 auto; align-self: center; width: calc(100vw - 24px); max-width: 228px; margin-top: 0; padding: 6px 9px; }
+      .hud-bubble::before { top: -7px; left: 50%; margin-left: -7px; border-width: 0 7px 8px 7px; border-color: transparent transparent rgb(11 19 34 / 0.94) transparent; }
+    }
     .hud-spotlight {
       position: fixed;
       box-sizing: border-box;
@@ -432,10 +557,378 @@
     }
   `;
 
+  function createHudButton(name, activate) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = name;
+    // Pointer use should not blur an in-progress edit. Keyboard activation remains native.
+    button.addEventListener('mousedown', e => e.preventDefault());
+    button.addEventListener('blur', scheduleFadeOut);
+    button.addEventListener('click', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.isTrusted) activate(e);
+    });
+    return button;
+  }
+
+  function canAnimateDragon() {
+    return petId === 'dragon' && !positioning?.dragging && !hudDisabled && !isPaused && !pausePending && !reducedMotion?.matches;
+  }
+
+  // Hit-test a bounded grid; never walk the page or inspect any field's contents.
+  function scorchTargets() {
+    const targets = [], seen = new Set();
+    const blocked = 'input,textarea,select,option,button,iframe,[contenteditable],[role=textbox],[role=combobox]';
+    const { innerWidth: w, innerHeight: h } = window;
+    for (const row of [.44, .7, .3, .86, .56, .16]) {
+      for (const col of [.5, .18, .82, .34, .66, .08, .92]) {
+        const el = document.elementFromPoint?.(w*col, h*row);
+        if (!el || seen.has(el) || el === hostEl) continue;
+        seen.add(el);
+        if (!el.matches('p,li,div,span,article,section,h1,h2,h3,h4,h5,h6,td,th,img,a,figcaption,pre,code')) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 38 || r.height < 16 || r.width > Math.min(640, w*.85) || r.height > Math.min(240,h*.38)) continue;
+        if (r.left < 0 || r.right > w || r.top < 0 || r.bottom > h || el.childElementCount > 16) continue;
+        if (el.isContentEditable || el.closest(blocked) || el.querySelector(blocked)) continue;
+        if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+        if (targets.some(({ rect: b }) => b.left < r.right && r.left < b.right && b.top < r.bottom && r.top < b.bottom)) continue;
+        targets.push({ el, rect: r });
+        if (targets.length === 6) return targets;
+      }
+    }
+    return targets;
+  }
+
+  function charElement(el) {
+    // Compose with the site's transforms. Never commit styles or cancel someone else's animation.
+    return el.animate([
+      { filter: 'none', transform: 'none', opacity: 1 },
+      { filter: 'sepia(1) saturate(6) brightness(.72)', transform: 'skewX(-2deg)', opacity: .95, offset: .28 },
+      { filter: 'sepia(1) brightness(.19) contrast(1.55)', transform: 'perspective(500px) rotateX(19deg) skewX(4deg) scale(.91)', opacity: .66, offset: .57 },
+      { filter: 'none', transform: 'none', opacity: 1 },
+    ], { duration: 1760, delay: 520, easing: 'ease-in-out', composite: 'accumulate' });
+  }
+
+  function createChainRig() {
+    let layer = null, context = null, sample = null;
+    let audible = true, version = 0;
+
+    // Seven irregular, inharmonic impacts with short noise attacks, one 380 ms mono sample.
+    function rattle(ctx) {
+      const rate = ctx.sampleRate, buffer = ctx.createBuffer(1, Math.ceil(rate*.38), rate);
+      const pcm = buffer.getChannelData(0);
+      for (const offset of [0, .027, .073, .089, .153, .206, .271]) {
+        const f = 2*Math.PI*(810 + Math.random()*890), start = Math.floor(rate*offset);
+        for (let i = 0; i < rate*.106; i++) {
+          const t = i/rate, p = t*f;
+          const metal = Math.sin(p) + .75*Math.sin(2.46*p) + .48*Math.sin(3.67*p);
+          pcm[start+i] += .115*(metal*Math.exp(-54*t) + (Math.random()-.5)*4*Math.exp(-240*t));
+        }
+      }
+      return buffer;
+    }
+
+    function silence() {
+      try { context?.close().catch(() => {}); } catch (_) {}
+      context = sample = null;
+    }
+
+    // The chain overlay shares the lifetime of a user-triggered breath.
+    function strike() {
+      layer = pets.createChains();
+      layer.classList.add('is-clashing');
+      layer.addEventListener('animationend', e => {
+        if (e.animationName === 'sparkFlash') layer?.classList.remove('is-clashing');
+      });
+      shadow.appendChild(layer);
+      playSound();
+    }
+
+    async function playSound() {
+      if (!audible || !window.AudioContext || !document.hasFocus?.()) return;
+      let ctx;
+      try {
+        ctx = context ??= new window.AudioContext();
+        if (ctx.state === 'suspended') await ctx.resume();
+        if (ctx !== context || ctx.state !== 'running') return;
+        sample ??= rattle(ctx);
+        const grant = await chrome.runtime.sendMessage({ cmd: 'hud_chain_sound' });
+        if (!grant?.ok || !(grant.expires - Date.now() >= 400) || ctx !== context || !audible ||
+            !canAnimateDragon() || document.visibilityState !== 'visible' || !document.hasFocus()) return;
+        const source = ctx.createBufferSource(), gain = ctx.createGain();
+        source.buffer = sample;
+        gain.gain.value = .38;
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        source.start();
+      } catch (_) {
+        if (ctx === context) silence(); // A late rejection must not close a newer strike.
+      }
+    }
+
+    function stop() {
+      layer?.remove();
+      layer = null;
+      silence();
+    }
+
+    function setSound(enabled, expected = version) {
+      if (expected !== version) return;
+      version++;
+      audible = enabled !== false;
+      if (!audible) silence();
+    }
+    return { strike, silence, stop, setSound, get version() { return version; } };
+  }
+
+  function createBreath() {
+    const scorches = [];
+    let timer = null, layer = null;
+    const allowed = () => canAnimateDragon() && document.visibilityState === 'visible' &&
+      hostEl?.isConnected && pillEl.classList.contains('is-visible');
+
+    function stop() {
+      clearTimeout(timer);
+      timer = null;
+      if (!layer) return;
+      for (const animation of scorches.splice(0)) animation.cancel();
+      chains.stop();
+      window.removeEventListener('scroll', stop, true);
+      window.removeEventListener('resize', stop);
+      layer.remove();
+      layer = null;
+      petBtn.classList.remove('is-firing');
+    }
+
+    function breathe() {
+      if (!allowed() || layer) return;
+      try {
+        const targets = scorchTargets();
+        layer = pets.createFire(petBtn.getBoundingClientRect(), targets.map(t => t.rect), petBtn.classList.contains('is-mirrored'));
+        for (const { el } of targets) {
+          try { scorches.push(charElement(el)); } catch (_) {} // The overlay also works without WAAPI.
+        }
+        chains.strike();
+        shadow.appendChild(layer);
+        petBtn.classList.add('is-firing');
+        window.addEventListener('scroll', stop, { capture: true, passive: true });
+        window.addEventListener('resize', stop);
+        timer = setTimeout(stop, 2650);
+      } catch (_) { stop(); } // Decorations must never block pause or a receipt.
+    }
+    return { breathe, stop, release: () => layer?.classList.add('is-released') };
+  }
+
+  function resetFeedback() {
+    clearTimeout(feedbackTimer);
+    feedbackTimer = null;
+    petBtn?.classList.remove('is-petted', 'is-flipping');
+  }
+
+  // Keep the requested anchor per-document. A CDP preview may borrow a different lane.
+  function positionHud() {
+    let press=null, frame=0, suppress=false, borrowed=false;
+    const limit=(v,end)=>Math.max(8,Math.min(end,v));
+    function dimensions() {
+      const r=pillEl.getBoundingClientRect();
+      const vp=window.visualViewport;
+      return { x:r.left, y:r.top, width:r.right-r.left, height:r.bottom-r.top,
+        left:vp?.offsetLeft||0, top:vp?.offsetTop||0,
+        maxX:(vp?.width||window.innerWidth)-(r.right-r.left)-8,
+        maxY:(vp?.height||window.innerHeight)-(r.bottom-r.top)-8 };
+    }
+    function place(x,y,d,remember=true) {
+      x=limit(x-d.left,d.maxX); y=limit(y-d.top,d.maxY);
+      if(remember) {
+        borrowed=false;
+        point={ x:(x-8)/Math.max(1,d.maxX-8), y:(y-8)/Math.max(1,d.maxY-8) };
+      }
+      pillEl.classList.add('is-placed');
+      pillEl.style.translate=`${Math.round(x+d.left)}px ${Math.round(y+d.top)}px`;
+      return { x:x+d.left, y:y+d.top };
+    }
+    function restore() {
+      if(!point || press) return;
+      const d=dimensions();
+      place(d.left+8+point.x*(d.maxX-8), d.top+8+point.y*(d.maxY-8), d, false);
+      borrowed=false;
+    }
+    function flush() {
+      frame=0;
+      if(!press?.moved) return;
+      const d=press.d;
+      const at=place(d.x+press.dx,d.y+press.dy,d);
+      flight?.move(at.x-d.x,at.y-d.y);
+    }
+    function down(e) {
+      if(!e.isTrusted || press || !e.isPrimary || e.button!==0) return;
+      suppress=false;
+      try { petBtn.setPointerCapture(e.pointerId); } catch (_) { return; }
+      e.preventDefault(); e.stopPropagation();
+      press={ id:e.pointerId, x:e.clientX, y:e.clientY, d:dimensions() };
+      clearHideTimer();
+    }
+    function move(e) {
+      if(!e.isTrusted || !press || press.id!==e.pointerId) return;
+      press.dx=e.clientX-press.x; press.dy=e.clientY-press.y;
+      if(!press.moved) {
+        if(press.dx**2+press.dy**2<25) return;
+        press.moved=suppress=true;
+        pillEl.classList.add('is-dragging');
+        resetFeedback(); fire.stop(); flight?.dock(); chains.silence();
+      }
+      e.stopPropagation();
+      if(e.type==='pointermove' && !frame) frame=window.requestAnimationFrame(flush);
+    }
+    function finish(e,quiet=false) {
+      if(!press || (e && (!e.isTrusted || press.id!==e.pointerId))) return;
+      if(e?.type==='pointerup') move(e);
+      if(frame) window.cancelAnimationFrame(frame);
+      flush();
+      const {id,moved}=press; press=null;
+      if(e?.type!=='pointerup') suppress=true;
+      try { petBtn.releasePointerCapture(id); } catch (_) {}
+      pillEl.classList.remove('is-dragging');
+      if(!quiet && moved) flight?.dock();
+      scheduleFadeOut();
+    }
+    function key(e) {
+      if(!e.isTrusted || press || e.altKey || e.ctrlKey || e.metaKey) return;
+      const dir={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+      if(!dir) return;
+      e.preventDefault(); e.stopPropagation();
+      const d=dimensions(), step=e.shiftKey?32:10;
+      place(d.x+dir[0]*step,d.y+dir[1]*step,d);
+      fire.release(); flight?.dock();
+    }
+    function swap(e) {
+      e.preventDefault();
+      if(!e.isTrusted || press || (suppress && e.pointerType==='touch')) return;
+      const d=dimensions();
+      const bottom=point ? d.y+d.height/2 < window.innerHeight/2 : !pillEl.classList.contains('is-bottom');
+      pillEl.classList.toggle('is-bottom', bottom);
+      if(point) place(d.x,d.top+(bottom?d.maxY:8),d);
+      fire.release(); flight?.dock();
+    }
+    function avoid(bottom) {
+      if(press) return;
+      pillEl.classList.toggle('is-bottom',bottom);
+      if(point) {
+        const d=dimensions(); borrowed=true;
+        place(d.x,d.top+(bottom?d.maxY:8),d,false);
+      }
+      fire.release(); flight?.dock();
+    }
+    function resize() {
+      finish(null,true); restore(); flight?.dock();
+    }
+    const blur=()=>{ finish(); chains.silence(); };
+    petBtn.addEventListener('pointerdown',down);
+    petBtn.addEventListener('pointermove',move);
+    for(const type of ['pointerup','pointercancel','lostpointercapture']) petBtn.addEventListener(type,e=>finish(e));
+    petBtn.addEventListener('keydown',key);
+    window.addEventListener('blur',blur);
+    window.addEventListener('resize',resize);
+    window.visualViewport?.addEventListener('resize',resize);
+    window.visualViewport?.addEventListener('scroll',resize);
+    const observer=window.ResizeObserver && new window.ResizeObserver(()=>{
+      if(!press && !borrowed && point) { restore(); if(!flight?.flying) flight?.dock(); }
+    });
+    observer?.observe(pillEl);
+    return { swap, avoid, restore, cancel:()=>finish(null,true),
+      blocked:e=>Boolean(press || (suppress && (e.detail>0 || e.pointerType))),
+      get held(){ return !!press; }, get dragging(){ return !!press?.moved; },
+      release(){ if(borrowed){ restore(); flight?.dock(); } },
+      dispose(){
+        finish(null,true); observer?.disconnect();
+        window.removeEventListener('blur',blur); window.removeEventListener('resize',resize);
+        window.visualViewport?.removeEventListener('resize',resize); window.visualViewport?.removeEventListener('scroll',resize);
+      }
+    };
+  }
+
+  function stopFlight() {
+    if(!flight) return;
+    flight.destroy(); flight=null;
+    petBtn.replaceChildren(faceEl);
+  }
+
+  function syncFlight(show) {
+    if(!show || petId!=='dragon') return stopFlight();
+    if(flight || !window.Path2D) return;
+    try {
+      petBtn.replaceChildren(pets.createHandle());
+      flight=globalThis.__cdpBridgeFlight?.mount(shadow,petBtn,faceEl);
+      if(!flight) petBtn.replaceChildren(faceEl);
+      positioning.restore();
+      if(point) flight?.dock();
+    } catch (_) { stopFlight(); petBtn.replaceChildren(faceEl); }
+  }
+
+  function syncPets() {
+    const hidden = document.visibilityState !== 'visible';
+    const dormant = hidden || reducedMotion?.matches || isPaused || pausePending || hudDisabled || !pillEl?.classList.contains('is-visible');
+    for (const el of [pillEl, frameEl, spotlightEl]) el?.classList.toggle('is-dormant', hidden || isPaused || pausePending);
+    if (dormant) { resetFeedback(); positioning?.cancel(); }
+    syncFlight(!dormant);
+    if (positioning?.dragging) return;
+    if (dormant || petId !== 'dragon') fire.stop();
+  }
+
+  function updatePet() {
+    if (!petBtn) return;
+    const sheep = petId === 'sheep';
+    petBtn.setAttribute('aria-label', sheep ? '摸摸瑞羊' : '业火铁链金龙（三爪）');
+    const guide = '按住拖动或用方向键移动，右键换边。';
+    petBtn.setAttribute('title', '按住拖动 · 方向键微移 · 右键换边');
+    petBtn.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown ArrowLeft ArrowRight');
+    petBtn.setAttribute('aria-description', guide + (sheep ? '点击或按 Enter 唤三阳开泰，再点踏云腾跃；不会暂停或恢复 AI。' :
+      '点击或按 Enter 触发喷火、锁链和穿屏特效。焦化会恢复，不会暂停或恢复 AI。'));
+    faceEl = pets.createFace(petId);
+    petBtn.replaceChildren(faceEl);
+  }
+
+  function setPet(id) {
+    const next = pets.normalize(id);
+    if (next === petId) return;
+    positioning?.cancel();
+    resetFeedback();
+    stopFlight();
+    petId = next;
+    updatePet();
+    syncPets();
+  }
+
+  function createPet() {
+    petBtn = createHudButton('hud-pet', e => {
+      if (positioning?.blocked(e)) return;
+      if (document.visibilityState !== 'visible' || !pillEl.classList.contains('is-visible')) return;
+      if (petBtn.classList.contains('is-flipping') || (petId === 'dragon' && !canAnimateDragon())) return;
+      if (feedbackTimer !== null && !isPaused && !pausePending && !reducedMotion?.matches) {
+        petBtn.classList.add('is-flipping');
+        fire.release();
+        flight?.launch(true);
+      } else if (petId === 'dragon') {
+        fire.breathe();
+        flight?.launch();
+      }
+      clearTimeout(feedbackTimer);
+      petBtn.classList.add('is-petted');
+      feedbackTimer = setTimeout(resetFeedback, petId === 'dragon' ? 1600 : 700);
+    });
+    updatePet();
+  }
+
   function ensureHud() {
     if (hostEl && hostEl.isConnected) return true;
     const mount = document.documentElement || document.body;
     if (!mount) return false;
+    // A page can remove the host mid-flight. Dispose while the old controls are still bound.
+    if (hostEl) {
+      positioning?.dispose();
+      stopPetEffects();
+    }
 
     const existing = document.getElementById(HUD_ID);
     if (existing?.shadowRoot?.querySelector('.hud-pill')) existing.remove();
@@ -464,9 +957,9 @@
     pillEl = document.createElement('div');
     pillEl.className = 'hud-pill';
 
-    dotEl = document.createElement('span');
-    dotEl.className = 'hud-dot';
-    dotEl.setAttribute('aria-hidden', 'true');
+    const stageEl = document.createElement('div');
+    stageEl.className = 'hud-stage';
+    createPet();
 
     labelEl = document.createElement('span');
     labelEl.className = 'hud-label';
@@ -474,27 +967,20 @@
     labelEl.setAttribute('aria-live', 'polite');
     labelEl.setAttribute('aria-atomic', 'true');
 
-    toggleBtn = document.createElement('button');
-    toggleBtn.type = 'button';
-    toggleBtn.className = 'hud-btn';
+    toggleBtn = createHudButton('hud-btn', () => {
+      if (!pausePending) syncPause(!isPaused);
+    });
     toggleBtn.setAttribute('aria-description', '暂停只阻止后续操作，不撤销已开始的操作。右键可将提示移到另一侧。');
-    // Pointer use should not blur an in-progress edit. Keyboard activation remains native.
-    toggleBtn.addEventListener('mousedown', e => e.preventDefault());
-    toggleBtn.addEventListener('contextmenu', e => {
-      e.preventDefault();
-      if (e.isTrusted) pillEl.classList.toggle('is-bottom');
-    });
-    toggleBtn.addEventListener('blur', scheduleFadeOut);
-    toggleBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!e.isTrusted || pausePending) return;
-      syncPause(!isPaused);
-    });
+    positioning = positionHud();
+    for (const btn of [petBtn, toggleBtn]) btn.addEventListener('contextmenu', positioning.swap);
 
-    pillEl.appendChild(dotEl);
-    pillEl.appendChild(labelEl);
-    pillEl.appendChild(toggleBtn);
+    stageEl.appendChild(petBtn);
+    stageEl.appendChild(toggleBtn);
+    const bubbleEl = document.createElement('div');
+    bubbleEl.className = 'hud-bubble';
+    bubbleEl.appendChild(labelEl);
+    pillEl.appendChild(stageEl);
+    pillEl.appendChild(bubbleEl);
 
     shadow.appendChild(style);
     shadow.appendChild(frameEl);
@@ -526,6 +1012,7 @@
     if (!label) {
       frameEl?.classList.remove('is-visible', 'is-paused', 'is-working');
       pillEl?.classList.remove('is-visible', 'is-paused', 'is-working');
+      syncPets();
       return;
     }
     if (!ensureHud()) return;
@@ -537,6 +1024,7 @@
       el.classList.toggle('is-working', working);
       if (el.getAttribute('data-outcome') !== result) el.setAttribute('data-outcome', result);
     }
+    syncPets();
     if (labelEl.textContent !== label) labelEl.textContent = label;
     const buttonText = isPaused ? '恢复 AI' : '暂停 AI';
     if (toggleBtn.textContent !== buttonText) toggleBtn.textContent = buttonText;
@@ -550,7 +1038,7 @@
     if (isPaused || activeOps > 0 || displayTimer !== null || !activity) return;
     hideTimer = setTimeout(() => {
       hideTimer = null;
-      if (shadow?.activeElement === toggleBtn) return; // blur schedules another fade
+      if (positioning?.held || shadow?.activeElement === toggleBtn || shadow?.activeElement === petBtn) return; // release or blur reschedules
       activity = outcome = '';
       renderHud();
     }, needsAttention(outcome) ? 5000 : FADE_OUT_MS);
@@ -559,7 +1047,9 @@
   function hideSpotlight() {
     clearTimeout(spotlightTimer);
     spotlightTimer = null;
+    awaitingReceipt = false;
     spotlightEl?.classList.remove('is-visible');
+    positioning?.release();
   }
 
   function avoidHud(bounds) {
@@ -567,10 +1057,11 @@
     const { x, y, width, height } = bounds;
     const rect = pillEl.getBoundingClientRect();
     if (x >= rect.right || x + width <= rect.left || y >= rect.bottom || y + height <= rect.top) return;
-    pillEl.classList.toggle('is-bottom', y + height / 2 < window.innerHeight / 2);
+    const bottom = y + height / 2 < window.innerHeight / 2;
+    positioning.avoid(bottom);
   }
 
-  function showSpotlight(bounds) {
+  function showSpotlight(bounds, preview = false) {
     if (hudDisabled || isPaused || !bounds) return;
     const { x, y, width: w, height: h } = bounds;
     if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return;
@@ -587,11 +1078,16 @@
       spotlightEl.classList.toggle('is-alt');
     }
     spotlightEl.classList.toggle('is-visible', true);
+    awaitingReceipt = preview;
+    spotlightTimer = setTimeout(hideSpotlight, preview ? PREVIEW_LIMIT_MS : SPOTLIGHT_MS);
+  }
 
-    spotlightTimer = setTimeout(() => {
-      spotlightTimer = null;
-      spotlightEl?.classList.remove('is-visible');
-    }, SPOTLIGHT_MS);
+  function finishSpotlight(msg) {
+    // Native actions serialize per tab and end with an outcome; concurrent reads do not.
+    if (!msg.outcome && activeOps) return;
+    if (needsAttention(msg.outcome)) return hideSpotlight();
+    if (msg.bounds) showSpotlight(msg.bounds);
+    if (awaitingReceipt) hideSpotlight(); // No valid final target.
   }
 
   function applyPause(paused) {
@@ -684,8 +1180,8 @@
     clearHideTimer();
     clearTimeout(displayTimer);
     displayTimer = null;
+    if (!starting) finishSpotlight(msg);
     if (!starting && needsAttention(msg.outcome)) {
-      hideSpotlight();
       return displayActivity(msg.label || RESULTS[msg.outcome], msg.outcome);
     }
     // Only a fresh operation after the reading window can supersede an alert.
@@ -700,7 +1196,6 @@
     if (activeOps) {
       return displayActivity(continuing ? 'AI 正在连续操作…' : msg.label || 'AI 正在操作此页面…');
     }
-    if (msg.bounds) showSpotlight(msg.bounds);
     displayActivity(latestSuccess || msg.label || '本次操作已结束', latestSuccess ? 'success' : '');
   }
 
@@ -713,7 +1208,11 @@
   function loadState() {
     syncPause();
     const version = ++preferenceVersion;
-    chrome.storage.local.get(['hudDisabled'], stored => {
+    const selected = ++petVersion;
+    const soundVersion = chains.version;
+    chrome.storage.local.get(['hudDisabled', 'petId', 'chainSound'], stored => {
+      chains.setSound(stored?.chainSound, soundVersion);
+      if (selected === petVersion) setPet(stored?.petId);
       if (version === preferenceVersion) setDisabled(stored?.hudDisabled);
     });
   }
@@ -725,17 +1224,35 @@
     if (msg?.type !== 'cdp_bridge_hud') return;
     if (msg.phase === 'start' || msg.phase === 'end') handleActivity(msg);
     else if (msg.phase === 'spotlight') {
-      showSpotlight(msg.bounds);
+      showSpotlight(msg.bounds, activeOps > 0);
       reply?.({ ok: true });
     } else if (!msg.phase && typeof msg.paused === 'boolean') applyPause(msg.paused);
   });
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !changes.hudDisabled) return;
+    if (area !== 'local') return;
+    if (changes.chainSound) chains.setSound(changes.chainSound.newValue);
+    if (changes.petId) {
+      petVersion++;
+      setPet(changes.petId.newValue);
+    }
+    if (!changes.hudDisabled) return;
     preferenceVersion++;
     setDisabled(changes.hudDisabled.newValue);
   });
+  function stopPetEffects() {
+    stopFlight();
+    fire.stop();
+    resetFeedback();
+  }
+
+  window.addEventListener('visibilitychange', event => { if (event.isTrusted) syncPets(); });
+  reducedMotion?.addEventListener('change', syncPets);
   window.addEventListener('pagehide', event => {
-    if (event.isTrusted) setTabMarker(false);
+    if (!event.isTrusted) return;
+    positioning?.cancel();
+    clearHideTimer();
+    stopPetEffects();
+    setTabMarker(false);
   });
   window.addEventListener('pageshow', event => {
     if (!event.isTrusted || !event.persisted) return;

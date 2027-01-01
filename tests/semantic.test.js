@@ -146,13 +146,13 @@ async function enterWithBrowserDefault(field, cancelAt) {
   const { result, request, run } = await observeAndAct(field, 'press', 'Enter');
   assert.equal(result._native.key, 'Enter');
   assert.equal(field.focused, true);
-  const check = await run({ ...request, method: 'revalidate' });
+  const check = await run({ ...request, method: 'revalidate', nativeKey: { key: 'Enter', modifiers: 0 } });
   assert.equal(check.status, 'success');
   assert.equal(field.events.length, 0);
   // Deliver the browser's key sequence only after preparation; no page fallback may submit.
   field.onEvent = event => { if (event.type === cancelAt) event.preventDefault(); };
   for (const type of ['keydown', 'keypress']) {
-    const event = { type, key: check._native.key, composed: true, preventDefault() { this.defaultPrevented = true; } };
+    const event = { type, key: check._native.key, isTrusted: true, composed: true, preventDefault() { this.defaultPrevented = true; } };
     field.dispatchEvent(event);
     if (event.defaultPrevented) break;
   }

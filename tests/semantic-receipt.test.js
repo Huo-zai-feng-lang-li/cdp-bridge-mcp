@@ -9,7 +9,7 @@ async function session(controls, setup = () => {}) {
   assert.equal(observed.status, 'success', observed.error);
   function action(action, value, ref = 'e1') {
     const req = { action, value, ref, page_revision: observed.page_revision };
-    return (method = 'act') => env.run({ ...req, method });
+    return (method = 'act', nativeKey) => env.run({ ...req, method, nativeKey });
   }
   return { ...env, observed, action };
 }
@@ -154,9 +154,12 @@ test('reuses successful edits only within their own revision, including native t
   }
   const press = action('press', 'a');
   assert.equal((await press())._native.key, 'a');
-  assert.equal((await press('revalidate')).status, 'success');
+  assert.equal((await press('revalidate', { key: 'a', modifiers: 0 })).status, 'success');
+  document.emit('keydown', field, { isTrusted: true, key: 'a' });
   field.value += 'a'; document.emit('input', field);
-  assert.equal((await press('finalize')).target_after.value, 'seconda');
+  const receipt = await press('finalize');
+  assert.equal(receipt.status, 'success');
+  assert.equal(receipt.target_after.value, 'seconda');
   assert.equal((await run({ method: 'act', page_revision: old, ref: 'e1', action: 'fill', value: 'stale' })).code, 'conflict');
   const next = action('fill', 'other field', 'e2');
   assert.equal((await next()).status, 'success');
@@ -172,6 +175,60 @@ test('compares raw values even without input events, including contenteditable a
     assert.equal((await action('fill', 'replace')()).code, 'conflict');
     assert.ok(field[key].endsWith('!'));
     assert.equal(field.focused, undefined);
+  }
+});
+
+test('reusing a named field for another record blocks the old ref before writing or leaking row keys', async () => {
+  for (const [tag, key, onFocus] of [['article', 'data-id', false], ['tr', 'data-row-key', true]]) {
+    const row = new FakeElement(tag, { attributes: { [key]: 'row-701' } });
+    const field = new FakeInput('input', { type: 'text', parent: new FakeElement('div', { parent: row }),
+      attributes: { 'aria-label': '备注', 'data-id': 'field-1' } });
+    const { observed, action } = await session([field]);
+    const recycle = () => row.attributes.set(key, 'row-702');
+    if (onFocus) field.onFocus = recycle; else recycle();
+    const result = await action('fill', 'wrong record')();
+    assert.deepEqual([result.code, field.value, field.events.length], ['stale', '', 0]);
+    assert.equal(result.requires_observe, true);
+    assert.doesNotMatch(JSON.stringify({ observed, result }), /row-70[12]/);
+  }
+});
+
+test('a stable inner wrapper cannot mask an outer record key change', async () => {
+  for (const key of ['data-row-key', 'data-key']) {
+    const row = new FakeElement('tr', { attributes: { [key]: 'row-701' } });
+    const wrapper = new FakeElement('div', { parent: row, attributes: { 'data-id': 'wrapper' } });
+    const field = new FakeInput('input', { type: 'text', parent: wrapper, attributes: { 'aria-label': '备注' } });
+    const { action } = await session([field]);
+    row.attributes.set(key, 'row-702');
+    const result = await action('fill', 'wrong record')();
+    assert.deepEqual([result.code, field.value, field.events.length], ['stale', '', 0]);
+  }
+});
+
+test('a stable record tolerates unrelated text, container state and position changes', async () => {
+  const container = new FakeElement('div', { attributes: { 'data-status': 'loading' } });
+  const row = new FakeElement('article', { text: 'Loading', parent: container, attributes: { 'data-id': 'row-801' } });
+  const field = new FakeInput('input', { type: 'text', parent: row, attributes: { 'aria-label': '备注' } });
+  const { action } = await session([field]);
+  row.textContent = row.innerText = 'Ready';
+  row.attributes.set('data-index', '3');
+  container.attributes.set('data-status', 'ready');
+  const fill = action('fill', 'correct');
+  assert.equal((await fill()).status, 'success');
+  assert.equal((await fill('finalize')).target_after.value, 'correct');
+});
+
+test('record identity is rechecked before native input and again on fill confirmation', async () => {
+  for (const kind of ['click', 'press', 'fill']) {
+    const row = new FakeElement('div', { attributes: { 'data-row-key': 'row-1' } });
+    const field = new FakeInput('input', { type: 'text', parent: row });
+    const { action } = await session([field]);
+    const act = action(kind, 'x');
+    assert.equal((await act()).status, 'success');
+    row.attributes.delete('data-row-key');
+    const result = await act(kind === 'fill' ? 'finalize' : 'revalidate');
+    assert.equal(result.code, kind === 'fill' ? 'unverified' : 'stale');
+    if (kind === 'fill') assert.equal(result.target_after, null);
   }
 });
 
@@ -447,6 +504,97 @@ test('a native key grant expires and is revoked on mismatch, keyup, cancellation
   await arm();
   await run({ ...request, method: 'finalize' });
   assert.equal(context.__cdpBridgeOwnEdit, undefined);
+});
+
+test('press without matching trusted keydown never reports delivery or retries', async () => {
+  for (const scenario of ['missing', 'synthetic', 'wrong target', 'wrong key', 'modifier', 'keyup', 'repeat', 'composing', 'expired', 'detached']) {
+    const field = new FakeInput('input', { type: 'text', value: 'unchanged' });
+    const other = new FakeElement('button');
+    const { action, context, document } = await session([field]);
+    let now = Date.now(); context.Date = { now: () => now };
+    const press = action('press', 'Backspace');
+    assert.equal((await press()).status, 'success');
+    assert.equal((await press('revalidate', { key: 'Backspace', modifiers: 0 })).status, 'success');
+    if (scenario === 'expired') now += 2000;
+    if (scenario === 'detached') field.isConnected = false;
+    else if (scenario !== 'missing') {
+      document.emit(scenario === 'keyup' ? 'keyup' : 'keydown', scenario === 'wrong target' ? other : field, {
+        isTrusted: scenario !== 'synthetic', key: scenario === 'wrong key' ? 'Delete' : 'Backspace',
+        shiftKey: scenario === 'modifier', repeat: scenario === 'repeat', isComposing: scenario === 'composing'
+      });
+    }
+    const result = await press('finalize');
+    assert.equal(result.code, 'unverified', scenario);
+    assert.equal(result.status, 'error');
+    assert.equal(result.requires_observe, true);
+    assert.equal(context.__cdpBridgeOwnEdit, undefined);
+    assert.equal(field.events.length, 0);
+    assert.equal(field.value, 'unchanged');
+  }
+});
+
+test('press accepts keydown at 200 ms but rejects it at 201 ms and invalidates the old ref', async () => {
+  for (const delay of [200, 201]) {
+    const field = new FakeInput('input', { type: 'text' });
+    const { action, context, document } = await session([field]);
+    let now = Date.now(); context.Date = { now: () => now };
+    const press = action('press', 'Enter');
+    assert.equal((await press()).status, 'success');
+    assert.equal((await press('revalidate', { key: 'Enter', modifiers: 0 })).status, 'success');
+    now += delay;
+    document.emit('keydown', field, { isTrusted: true, key: 'Enter' });
+    const receipt = await press('finalize');
+    assert.equal(receipt.status, delay === 200 ? 'success' : 'error');
+    assert.equal(receipt.requires_observe, delay === 201);
+    if (delay === 201) {
+      assert.equal(receipt.code, 'unverified');
+      const stale = await press();
+      assert.equal(stale.code, 'stale');
+      assert.equal(stale.requires_observe, true);
+    }
+  }
+});
+
+test('press confirms a normalized key on the exact target, even when canceled or focus moves, only once', async () => {
+  const button = new FakeElement('button');
+  const { action, document, context } = await session([button]);
+  const press = action('press', 'Shift+Tab');
+  const arm = async () => {
+    assert.equal((await press()).status, 'success');
+    assert.equal((await press('revalidate', { key: 'Tab', modifiers: 8 })).status, 'success');
+  };
+  const key = { isTrusted: true, key: 'Tab', shiftKey: true, defaultPrevented: true };
+  await arm();
+  document.emit('keydown', button, key);
+  document.activeElement = null;
+  assert.equal((await press('finalize')).status, 'success');
+  document.emit('keydown', button, key);
+  await arm();
+  assert.equal((await press('finalize')).code, 'unverified');
+  assert.equal(context.__cdpBridgeOwnEdit, undefined);
+});
+
+test('evicted press revisions defer to the dispatcher instead of claiming success', async () => {
+  const { action, run, observed, context } = await session([new FakeElement('button')]);
+  const press = action('press', 'Enter');
+  assert.equal((await press()).status, 'success');
+  assert.equal((await press('revalidate', { key: 'Enter', modifiers: 0 })).status, 'success');
+  for (let i = 0; i < 8; i++) await run({ method: 'observe' });
+  assert.equal(context.__cdpBridgeSemanticStateV1.has(observed.page_revision), false);
+  assert.equal(await press('finalize'), null);
+  assert.equal(context.__cdpBridgeSemanticStateV1.press, undefined);
+});
+
+test('a press followed by navigation still reports the new page and requires observation', async () => {
+  const { action, context } = await session([new FakeElement('button')]);
+  const press = action('press', 'Enter');
+  assert.equal((await press()).status, 'success');
+  assert.equal((await press('revalidate', { key: 'Enter', modifiers: 0 })).status, 'success');
+  context.location.href += '#next';
+  const result = await press('finalize');
+  assert.equal(result.status, 'success');
+  assert.equal(result.target_after, null);
+  assert.equal(result.requires_observe, true);
 });
 
 test('final click receipt requires a trusted hit, rejects retargeting, and tolerates navigation', async () => {

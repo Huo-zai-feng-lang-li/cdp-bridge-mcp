@@ -445,21 +445,69 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_navigate_waits_for_target_commit_and_never_replays(self):
+        actual = "https://example.test/slow#landing"
+        old = "https://example.test/old"
         probes = [
-            {"data": {"result": {"value": {"href": "https://example.test/old", "ready": "complete"}}}},
-            {"data": {"result": {"value": {"href": "https://example.test/slow", "ready": "interactive"}}}},
+            {"href": old, "ready": "complete", "nav_url": old, "http_status": 200},
+            {"href": actual, "ready": "interactive", "nav_url": actual, "http_status": 403},
         ]
         def dispatch(payload, **kwargs):
             cmd = json.loads(payload)
             if cmd.get("cmd") == "tabs":
-                return {"data": {"id": 22, "url": "https://example.test/slow"}}
-            return probes.pop(0)
+                return {"data": {"id": 22, "url": old, "extra": "kept"}}
+            return {"data": {"result": {"value": probes.pop(0)}}}
         self.driver.execute_js.side_effect = dispatch
         result = await self.call_tool(server.browser_navigate, "https://example.test/slow")
         self.assertEqual(result["status"], "success")
+        self.assertEqual(result["data"], {"id": 22, "url": actual, "extra": "kept"})
+        self.assertIn(actual, result["msg"])
+        self.assertEqual(result["http_status"], 403)
         sent = [json.loads(c.args[0]) for c in self.driver.execute_js.call_args_list]
-        self.assertEqual(sum(1 for item in sent if item.get("cmd") == "tabs"), 1)
+        self.assertEqual([item["method"] for item in sent], ["navigate", "Runtime.evaluate", "Runtime.evaluate"])
+        self.assertIn("responseStatus", sent[-1]["params"]["expression"])
         self.assertEqual(len(probes), 0)
+
+    async def test_navigate_ignores_timing_for_a_different_url(self):
+        url = "https://example.test/next"
+        probe = {"href": url, "ready": "complete", "nav_url": "https://example.test/", "http_status": 200}
+        self.driver.execute_js.side_effect = [{"data": {"id": 22}}, {"data": {"result": {"value": probe}}}]
+        result = await self.call_tool(server.browser_navigate, url)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["data"], {"id": 22, "url": url})
+        self.assertIsNone(result["http_status"])
+
+    async def test_navigate_does_not_attribute_old_document_status_to_reload_or_hash_change(self):
+        url = "https://example.test/a"
+        for before, target, observed, expected in [
+            (url, url, url, None),
+            (url + "#old", url, url + "#old", None),
+            (url + "#old", url, url, None),
+            (url + "#old", url + "#new", url + "#new", None),
+            (url, url + "?page=2", url + "?page=2", 200),
+        ]:
+            with self.subTest(before=before, target=target, observed=observed):
+                self.tabs[1]["url"] = before
+                probe = {"href": observed, "ready": "complete", "nav_url": observed, "http_status": 200}
+                self.driver.execute_js.reset_mock()
+                self.driver.execute_js.side_effect = [{"data": {"id": 22}}, {"data": {"result": {"value": probe}}}]
+                result = await self.call_tool(server.browser_navigate, target)
+                self.assertEqual(result["status"], "success")
+                self.assertEqual(result["data"]["url"], observed)
+                self.assertEqual(result["http_status"], expected)
+                self.assertEqual(self.driver.execute_js.call_count, 2)
+
+    async def test_navigate_preserves_legacy_data_and_does_not_guess_http_status(self):
+        self.tabs[1]["type"] = "http"
+        url = "https://example.test/next"
+        for data, status in [(url, None), ({"other": 1}, 0), (None, True), ([1], 600)]:
+            with self.subTest(data=data, status=status):
+                self.driver.jump.return_value = {"data": data}
+                probe = {"href": url, "ready": "complete", "nav_url": url, "http_status": status}
+                self.driver.execute_js.return_value = {"data": {"result": {"value": probe}}}
+                result = await self.call_tool(server.browser_navigate, url)
+                self.assertEqual(result["status"], "success")
+                self.assertEqual(result["data"], data)
+                self.assertIsNone(result["http_status"])
 
     async def test_navigate_error_page_and_stalled_load_are_not_success(self):
         with patch.object(server, "NAVIGATE_READY_SECONDS", 0.05):
@@ -482,6 +530,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             self.driver.execute_js.side_effect = slow_probe
             result = await self.call_tool(server.browser_navigate, "https://example.test/slow")
             self.assertEqual(result["status"], "timeout")
+            self.assertEqual(result["current_url"], "https://example.test/")
             sent = [json.loads(c.args[0]) for c in self.driver.execute_js.call_args_list]
             self.assertEqual(sum(1 for item in sent if item.get("cmd") == "tabs"), 1)
 

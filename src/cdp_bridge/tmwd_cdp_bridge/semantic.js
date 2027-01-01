@@ -32,11 +32,19 @@ async function semanticPageOperation(request) {
       if (click.pending.hit) delete store.click;
     };
     for (const type of ['pointerdown', 'click']) globalThis.addEventListener(type, delivered, { capture: true, passive: true });
+    // Observe only the first trusted keydown after revalidation, including on non-editors.
+    globalThis.addEventListener('keydown', event => {
+      const press = store.press;
+      if (!press || !event.isTrusted) return;
+      delete store.press;
+      if (press.matches(event.composedPath()[0], event)) press.pending.received = true;
+    }, { capture: true, passive: true });
     return store;
   };
   const purgeStates = store => {
     const now = Date.now();
     if (store.click?.until < now) delete store.click;
+    if (store.press?.until < now) delete store.press;
     for (const [key, value] of [...store.entries()]) if (now > value.expiresAt) store.delete(key);
     while (store.size > maxStates) store.delete(store.keys().next().value);
   };
@@ -146,30 +154,31 @@ async function semanticPageOperation(request) {
   };
   const excluded = '#cdp-bridge-hud-root, #ljq-ind, [hidden], [aria-hidden="true"], [inert]';
   const parentOf = el => el.assignedSlot || el.parentElement || el.getRootNode()?.host;
+  const hiddenStyle = (style, ignoreOpacity = false) => style.display === 'none' || style.visibility === 'hidden' ||
+    style.visibility === 'collapse' || style.contentVisibility === 'hidden' || (!ignoreOpacity && style.opacity === '0');
   const visible = (el, initialStyle) => {
     if (!el.isConnected) return false;
     for (let node = el; node; node = node.getRootNode().host) {
       if (node.closest(excluded)) return false;
     }
-    initialStyle ||= getComputedStyle(el);
+    const style = initialStyle || getComputedStyle(el);
+    const transparentSelect = el.tagName === 'SELECT' && style.opacity === '0';
+    if (style.pointerEvents === 'none' || hiddenStyle(style, transparentSelect)) return false;
     if (typeof el.checkVisibility === 'function') {
       try {
-        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true })) return false;
+        if (!el.checkVisibility({ checkOpacity: !transparentSelect, checkVisibilityCSS: true, contentVisibilityAuto: true })) return false;
       } catch (_) {}
-    } else {
-      let current = el;
-      while (current) {
-        const currentStyle = current === el ? initialStyle : getComputedStyle(current);
-        if (currentStyle.display === 'none' || currentStyle.visibility === 'hidden' || currentStyle.visibility === 'collapse' ||
-            currentStyle.opacity === '0' || currentStyle.contentVisibility === 'hidden') return false;
-        current = parentOf(current);
+    }
+    // Skipping the select's own opacity must not skip transparent ancestors.
+    if (transparentSelect || typeof el.checkVisibility !== 'function') {
+      for (let node = parentOf(el); node; node = parentOf(node)) {
+        const ancestor = getComputedStyle(node);
+        if (hiddenStyle(ancestor) || (transparentSelect && ancestor.pointerEvents === 'none')) return false;
       }
     }
-    const style = initialStyle;
-    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
-        style.opacity === '0' || style.pointerEvents === 'none' || style.contentVisibility === 'hidden') return false;
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 ? rect : null;
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return !transparentSelect || coversSelectLabel(el, rect) ? rect : null;
   };
   const inViewport = rect => rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
   // Follow the actual hit through open roots. A host alone cannot prove an inner hit.
@@ -195,6 +204,39 @@ async function semanticPageOperation(request) {
       if (hitAt(el, x, y)) return { x, y };
     }
     return null;
+  };
+  const intersect = (a, b) => ({
+    left: Math.max(a.left, b.left), top: Math.max(a.top, b.top),
+    right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom)
+  });
+  // A styled native picker must cover actual label text, not just its padding.
+  const coversSelectLabel = (el, rect) => {
+    if (el.multiple || el.size > 1 || isDisabled(el) || !el.labels?.length || !pointFor(el, rect)) return false;
+    const range = document.createRange?.();
+    if (!range?.getClientRects) return false;
+    const coversText = (node, bounds) => {
+      if (node.nodeType !== 3) return false;
+      for (const word of node.textContent.matchAll(/\S+/g)) {
+        range.setStart(node, word.index);
+        range.setEnd(node, word.index + word[0].length);
+        for (const fragment of range.getClientRects()) {
+          if (pointFor(el, intersect(bounds, fragment))) return true;
+        }
+      }
+      return false;
+    };
+    return Array.from(el.labels).some(label => {
+      const box = label.control === el && visible(label);
+      if (!box) return false;
+      const bounds = intersect(rect, box);
+      return Array.from(label.childNodes).some(node => {
+        if (node.nodeType === 3) return coversText(node, bounds);
+        // Never count the select's own options as a visible caption.
+        if (node.nodeType !== 1 || isInputLike(node) || node.children.length) return false;
+        const leaf = visible(node);
+        return leaf && Array.from(node.childNodes).some(text => coversText(text, intersect(bounds, leaf)));
+      });
+    });
   };
   const isDisabled = el => Boolean((typeof el.matches === 'function' && el.matches(':disabled')) ||
     el.disabled || el.getAttribute('aria-disabled') === 'true');
@@ -235,10 +277,20 @@ async function semanticPageOperation(request) {
     }
     return description;
   };
-  const signatureOf = (el, control) => [
+  // Virtual lists reuse controls. Bind explicit keys, not mutable row text or positions.
+  const recordAttrs = ['data-row-key', 'data-row-id', 'data-record-id', 'data-item-id', 'data-id', 'data-key'];
+  const recordKeys = el => {
+    const chain = [];
+    for (let node = el; node && node !== document.body; node = parentOf(node)) {
+      const keys = recordAttrs.map(name => node.getAttribute(name));
+      if (keys.some(Boolean)) chain.push(keys);
+    }
+    return chain;
+  };
+  const signatureOf = (el, control) => JSON.stringify([
     control?.role ?? roleOf(el), control?.name ?? nameOf(el), el.tagName, el.type || el.getAttribute('type') || '',
-    el.getAttribute('href') || '', el.closest('form')?.getAttribute('action') || ''
-  ].join('|');
+    el.getAttribute('href') || '', el.closest('form')?.getAttribute('action') || '', recordKeys(el)
+  ]);
   const isInputLike = el => {
     const tag = el.tagName.toLowerCase();
     return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
@@ -316,8 +368,8 @@ async function semanticPageOperation(request) {
   };
 
   const candidates = limit => {
-    const selector = 'button, a[href], input:not([type="hidden"]), textarea, select, summary, [role="button"], [role="link"], [role="textbox"], [role="menuitem"], [role="tab"], [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [onclick], .el-button, [class*="-btn"], [class*="btn-"], .button, .btn';
-    const container = 'button, a[href], summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], .el-button';
+    const selector = 'button, a[href], input:not([type="hidden"]), textarea, select, summary, [role="button"], [role="link"], [role="textbox"], [role="menuitem"], [role="option"], [role="tab"], [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [onclick], .el-button, [class*="-btn"], [class*="btn-"], .button, .btn';
+    const container = 'button, a[href], summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], .el-button';
     const hits = [], covered = [], offscreen = [];
     let total = 0;
     const collect = (el, style) => {
@@ -474,19 +526,22 @@ async function semanticPageOperation(request) {
   // Match one native key sequence, never a blanket grace period for the whole editor.
   const modifiersOf = event => (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) |
     (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
-  const expectKey = (el, { key, modifiers }) => {
+  const expectKey = (el, { key, modifiers }, pending) => {
     const until = Date.now() + 200;
+    const inScope = (node, event) => node === el && Date.now() <= until && !event.isComposing;
+    const matches = (node, event) => inScope(node, event) && !event.repeat &&
+      event.key === key && modifiersOf(event) === modifiers;
+    store.press = { until, matches, pending };
+    if (!isInputLike(el)) return;
     let down = false;
     globalThis.__cdpBridgeOwnEdit = (node, event) => {
       if (!event.isTrusted) return false;
-      const matches = node === el && Date.now() <= until && !event.isComposing;
-      if (matches && !down && event.type === 'keydown' && !event.repeat &&
-          event.key === key && modifiersOf(event) === modifiers) {
+      if (!down && event.type === 'keydown' && matches(node, event)) {
         down = true;
         return true;
       }
       delete globalThis.__cdpBridgeOwnEdit;
-      if (!matches || !down || event.type !== 'input') return false;
+      if (!inScope(node, event) || !down || event.type !== 'input') return false;
       return Boolean(modifiers & 7) || [...key].length > 1 || event.data === key;
     };
   };
@@ -499,7 +554,7 @@ async function semanticPageOperation(request) {
     if (action === 'press') {
       if (!pointFor(target.el)) return blocked();
       if (native.key !== String(request.value || 'Enter')) return fail('stale', 'Prepared key changed.');
-      if (request.nativeKey && isInputLike(target.el)) expectKey(target.el, request.nativeKey);
+      if (request.nativeKey) expectKey(target.el, request.nativeKey, pending);
     } else {
       // Hover styles may nudge the target. Verify the original point, not a new center.
       const { x, y } = native;
@@ -571,6 +626,8 @@ async function semanticPageOperation(request) {
     return snapshot(el) === expected;
   };
   const finalize = () => {
+    // A lost revision is not proof of navigation. Let the dispatcher check the committed URL.
+    if (action === 'press' && !state) return null;
     const after = summary();
     const pending = target?.pending;
     if (target) delete target.pending;
@@ -584,6 +641,10 @@ async function semanticPageOperation(request) {
     }
     if (action === 'click' && valid && !pending.hit) {
       return { ...result, ...fail('unverified', 'Click delivery could not be confirmed. Inspect the page before continuing.') };
+    }
+    if (action === 'press' && samePage && !pending?.received) {
+      state.refs.delete(ref);
+      return { ...result, ...fail('unverified', 'Key delivery could not be confirmed. Inspect the page; do not retry automatically.') };
     }
     if (action === 'fill' && (!valid || !confirmed(pending.expected))) {
       state?.refs.delete(ref);
@@ -604,7 +665,7 @@ async function semanticPageOperation(request) {
       return fail('invalid', 'action must be click, fill, press, scroll, or hover.');
     }
     delete globalThis.__cdpBridgeOwnEdit;
-    if (store) delete store.click;
+    if (store) { delete store.click; delete store.press; }
     if (request.method === 'finalize') return finalize();
     if (!request.native) return fail('invalid', 'Native dispatch is required.');
     if (request.method === 'revalidate') return revalidate();

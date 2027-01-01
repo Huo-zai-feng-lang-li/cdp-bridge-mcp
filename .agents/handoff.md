@@ -1,3 +1,72 @@
+# 最新接续状态 (2027-01-01 18:10)
+
+- **本轮核心**：用户要求“优化美化龙，AI 操控电脑”，随后追加“全屏动画有点影响看屏幕”。已完成两件事：①精绘默认三爪业火铁链金龙；②默认静默——日常只显示停靠金龙与状态气泡，只有点龙/Enter 才播放全屏特效。
+- **视觉精修**：`pets.js` 重绘龙首（鹿枝双角、回卷朱红鬃焰、赤红熔金竖瞳、獠牙须吻收尖）、三枚弯钩利爪、分层火尾、静态龙与分身统一鎏金/朱红/深酒红棕；背景锁链常态透明度 28%→17%。`effects.js` 停靠脊线按可用宽度减弯折、前后肢按真实锚点 (80,13)/(31,14) 接合、远肢压暗、镜像背腹同向；鳞甲改错落咬合、保留弧形腹甲；穿屏特效由玻璃折射面板改为「金色云雾+紫金雷电」，云锚定龙身真实断口（cuts）避免黑缝，puffs 纹理只建一次。
+- **清晰度修复（根因）**：原停靠用整屏低分画布（2.5DPR 下仍约 1x），且降质后回停不恢复。现停靠按龙身范围 `dockBounds()` 单独画布（DPR 上限 2.5，预算 1.05Mpx），飞行仍用整屏 1.25/560k 预算；`dock()` 重置 quality=52 并重采样，回停恢复清晰。
+- **静默模式**：删除环境自动喷火（含报错时 breathe）、自动/接收跨页巡游、全屏锁链常驻、悬停召唤；`content.js` 中加载仅隐藏 HUD；正常操作/悬停/成功的特效入口全部移除，仅点击或键盘 Enter 触发 `chains.strike()`+`fire.breathe()`+`patrol.launch()`+`flight.launch()`。弹窗提示与中英 README 已同步。
+- **验证**：单进程 `node --test --test-isolation=none tests/*.test.js` **252/252 通过**（改前同为 252/252）；`node --check` 通过。六视口（1440/1920/1024/390/320/140）×正向与镜像逐帧模拟：停靠、起飞、翻转、慢帧降质、回停尺寸一致、销毁释放、无横向溢出、画布 pointer-events:none 全部通过。实拍：`.agents/dragon-art-comparison.png`（上优化前/下优化后）、`dragon-art-quiet-dark.png`、`dragon-art-quiet-light.png`、`dragon-art-glass.png`、`dragon-art-mobile.png`。识图复核：龙首龙身连贯、三爪与鳞可辨、深浅底可读；仅原始版前爪贴下沿，已加边距。
+- **性能实测**：[报告](.agents/dragon-perf-report.md)。60Hz 全趟 352 次运动绘制；JS 均值 0.046–0.050ms、p95≤0.10ms；双断口云雷 8 贴图/16 描边/0 动态渐变（初版 20/24/2）；停靠画布 775,008px(1920) 与 1,048,458px(1440)，13,788 组样本四边均≥4px；90Hz 重绘门限 13→10ms，模拟 44.96→89.91fps。含光栅 CPU 代理 3.64–5.92ms/帧，非 Chrome 实测。
+- **并行修复（6.3 代理）**：effects.js 断口改每段首尾 4 锚点+最小云尺寸、爪贴图扩 100×90/90×96、取整防超预算、销毁后绘制防护、云纹理懒建、回停恢复 52 段；content.js 修音效延迟误关、取消后冷却拦截、缩放中断提示不消失、HUD 重建残留；pets.js 修龙角/烟气越界、链网常态 17%（喷火峰值 34%）、删永久提亮规则；tests 补 101 帧几何断言。
+- **v0.1.37（2027-01-01）**：按用户要求移除“放出的小龙”全部行为（点击/Enter 只保留喷火、锁链、腾云穿屏；content 不再发送或接收巡逻消息）；穿屏玻璃梯形已由金云+紫金雷电替代，重载扩展后不再显示淡蓝面板。全套 251/251；扩展包实测约 197.8 KB，README/EN 已同步为约 200 KB。
+- **改动文件**：`pets.js`（615 行）、`effects.js`（394 行）、`content.js`、`popup.html`、`tests/content.test.js`、`README.md`、`doc/README_EN.md`。未升版本（仍 0.1.36）、未提交 Git、未重载用户浏览器。
+- **未覆盖/遗留**：真实工具栏 popup 未点；未在用户真实标签页直接观察静默态（用独立后台空白页+真实 content/pets/effects 渲染）；跨页分身消息通道保留但仅手动点击会发送，未做真实双标签联动验证；浅底细链与白色高光偏淡。
+- **下一步**：用户确认后执行 `browser_reload_extension` 或手动重载扩展，在真实页面点一次龙验收静默与手动特效。
+
+---
+# 最新接续状态 (2027-01-01 16:38)
+
+- **本轮核心**：用户否决首版“圆胖小龙图标”，要求“长龙、有爪子、有鳞/鳍类细节、追逐打闹、交互/动画更多、注意性能”，并指定派新 6.3 子代理重做。新 `long-dragon-v5` 已完成：默认长金龙 **336×168**（四段起伏、74 鳞、四爪、角/须/鬃、背鳍/腹甲、火焰尾鳍、金珠，头朝右面向气泡）；悬停抬爪/扬须/眼神/金珠、按住点头、点击/Enter 开心唤双龙、再点翻腾；原版小猫仍可在弹窗切换。最终报告：[长龙宠物、切换器与 P0 修复验收](CDP-长龙宠物与切换器验收-20270101.md)。
+- **切换与弹窗**：工具栏图标 popup 的“操作宠物”原生 radio（金龙默认 / 小猫原版），`chrome.storage.local.petId`；缺省/非法→dragon，`storage.onChanged` 已开标签热切换，不重载/不打断。弹窗 420×600，实际内容约 564.55px 无裁切。真实工具栏 popup URL 未直接打开（桥仅支持 http(s)，`chrome://extensions` 导航致 CDP detach）；用真实 popup 源码 + iframe + mock Chrome API 验证 UI/键盘，VM 验证存储热切换；真实图标点击链路仍建议人工点一次。证据：[弹窗预览](long-dragon-popup-preview.png)。
+- **追逐/巡游**：工作态约 1s 自动派一组（约 12s 冷却），可信点击/Enter 立即派，双龙沿弧线追尾/绕圈/翻腾，单组最多 2 只、约 4.45s 回收，17 个 SVG 子节点/只；分身层在 HUD 之下、回程避开挂牌。后台 `hud_pet_patrol`→`cdp_bridge_pet_visit` 只传 ±1，4s 冷却、最多 3 个其它标签（其它窗口活动页优先、同窗口邻近最多 2），暂停/受限标签跳过；接收页临时层，隐藏最多排队一次。暂停、隐藏、`hudDisabled`、切猫、reduce 立即清理。范围限 Chrome 标签/窗口，不能桌面外绘制。
+- **P0 修复**：独立实测发现 `browser_execute_js` 用户脚本抛 `EvalError` 会被误判 CSP 重放，一次调用执行两次（旧版 5/5）。新 `js-once-v5` 只改 `background.js` + `tests/background.test.js`：桥仅创建未调用函数失败才回退；页面用 `throw 0` 前缀预解析；CDP 用 `Runtime.compileScript` 纯编译决定包装，`Runtime.evaluate` 最多一次；运行期异常/异步拒绝/序列化/传输不重放。独立复验真机 84 次投递/84 计数均 1，严格 CSP 一次成功；后台 54/54。详见：[基线实测](CDP-可用性与性能实测-20270101.md) 与 [修复复验](CDP-修复复验-20270101.md)。
+- **性能复验**：长龙后台 HUD 156 个 Shadow 元素（旧 64）、常规 20–21 个 CSS 动画（旧 11–14，主龙 12）、互动峰值 23；118 秒 121 样本无新增长任务。隔离函数补证：连续触发 10 次最多 1 层/2 只/43 元素，约 4.59s 回收；这不是实装前台分身验收。基础工具 36/36；后台鼠标约 5.2s、默认 JS 监测约 300ms（no_monitor 62ms）等老瓶颈仍在。
+- **测试**：主代理独立复跑 Node 全套 **237/237**（content 62、background 54）；`node --check`（background/content/pets/popup）与 `git diff --check` 通过（仅 LF/CRLF 警告）。Python 全套 **105 项：104 过 + 1 known error**（`test_screenshot_save_path_writes_real_png...`，临时目录 `WinError 5`，本轮新增 `tmpju03htaw`，非本轮引入）。
+- **改动**：`pets.js`（新，共享素材/弹窗预览）、`content.js`、`popup.html`、`popup.js`、`background.js`、`manifest.json`（仅 `content_scripts` 加 `pets.js`，无新权限）；`tests/{content,background,hud}.test.js`；`README.md`、`doc/README_EN.md` 已同步长龙/切换/分身/P0 语义。未升版本（仍 0.1.36）、未提交 Git、未发布；`server.py`/`semantic.js` 上轮修改保留。
+- **证据/截图**：`long-dragon-work.png`（浅底）、`long-dragon-light-detail.png`、`long-dragon-work-detail.png`（深底 2×）、`long-dragon-hover.png`、`long-dragon-pet.png`、`long-dragon-tumble.png`、`long-dragon-chase-out.png`、`long-dragon-chase.png`、`long-dragon-incoming.png`、`long-dragon-390/320/280/160/140/561.png`、`long-dragon-popup-preview.png`、`long-dragon-paused-receipt.png`（真实暂停 DOM 快照，非原标签直接截图）、`long-dragon-reduce.png`。旧 `pet-dragon-*` 圆胖龙截图与 `CDP-宠物徽标重做验收-20270101.md` 属被否决版本，仅留历史。
+- **真机已验**：默认 dragon 与 336×168；真实点击龙头 3/3 trusted 命中、未点暂停；长龙子代理用后台焦点模拟完成真实点击/Enter/双点翻腾、双龙出发/回环、B→A/C relay（含隐藏排队）、390/320/280/160/140/561 无溢出与不重叠、真实点击挂牌暂停后恢复挂牌/后续脚本被拒/重载清理、reduce 动画 0/分身 0；均无新增长任务（其自测）。独立复验仅做后台页（无前台分身）。
+- **未覆盖/遗留**：真实工具栏 popup 图标点击、真实多物理显示器、实装前台分身独立帧率/内存曲线、触摸、真人点“恢复 AI”；`server.py` 新导航逻辑需重启 Python 主桥后真机复验；后台新页输入 `unverified`/鼠标约 5s/默认监测慢/长页 observe 全量扫描等未优化；无稳定记录键仍可能写错行；复杂自定义控件可能漏识别。
+- **建议下一步**：1) 用户人工点一次工具栏图标验证真实 popup（或用真实扩展页 URL）；2) 重启加载当前 `src/` 的 Python 主桥，复验导航 `data.url`/`http_status`；3) 按用户风格反馈继续调长龙（目前主代理审图已通过：横向长身、爪、鳞、深/浅底醒目、弹窗无裁切）；4) 决定是否升版本/提交/发布。
+
+---
+
+# 最新接续状态 (2027-01-01 15:21)
+
+- **核心进展**：顶部提示条按用户要求重做为“整只动态宠物就是徽标”，不再是胶囊内图标。透明舞台 `.hud-pill` 内是 `.hud-cat`（112×146：108×108 原生 SVG 坐猫 + 94×44 项圈挂牌 `.hud-btn`）与 `.hud-bubble`（200px 短气泡，内含 `.hud-label`）。证据：[宠物徽标重做验收](CDP-宠物徽标重做验收-20270101.md)；预览：`pet-badge-work.png`（真实工作态）、`pet-badge-pet.png`（可信点击摸猫）、`pet-badge-paused.png`（真实节点样式预览，图内标注）。旧 `hud-pet-*.png`/`CDP-修复真机验收-20270101.md` 属上一轮胶囊设计，已被本轮取代。
+- **交互与视觉**：工作态呼吸/摆尾/眨眼 + 专注眉；暂停态闭眼睡脸 + Zzz + 琥珀“恢复 AI”挂牌；摸猫 `is-petted` 约 700ms 开心眼/腮红/爱心；成功笑眼；错误担忧眉嘴。所有动画仅在 `prefers-reduced-motion: no-preference` 启用，reduce 下仍保留静态表情且真机 animationName 全 none。SVG 仅着色路径 `pointer-events: visiblePainted` 接指针并冒泡到 `.hud-pet`，透明空白与气泡穿透页面；右键小猫或挂牌均可换边。保留暂停确认/错误、标题标识、frame、spotlight 等回执/20s 兜底、编辑焦点、aria-live 和懒挂载。
+- **实现中修掉的 UI 缺陷**：通用 `.hud-pill button` 重置覆盖挂牌底色与文字（改用 `.hud-pill .hud-btn`）；≤280px 竖排时 `.hud-cat` 的 flex-basis:112px 被当高度导致气泡压挂牌（改 `flex:none;width:112px;height:146px`）；工作眉从凶狠改为柔和专注。
+- **真机结果**（2027-01-01 15:21，Chrome 147；1536×682，暂停页 1920×898）：可信鼠标点击小猫 → `.hud-pet.is-petted` 约 700ms 后自动移除、挂牌仍“暂停 AI”、不暂停；真实点击挂牌中心 → trusted onTag 事件、1ms 内 `hud-pill is-visible is-paused`、label “已暂停 AI · 已阻止后续操作”、挂牌“恢复 AI”，随后 `browser_execute_js` 返回 `Tab is paused by user (human takeover active)`；重载扩展仅用于解除接管/清理，未宣称真人点恢复通过。390/320/280/160/140 宽均无横向溢出、控件与气泡全在视口内且不重叠；触摸未复测。
+- **回归**：Node 全套 **204/204**（`content.test.js` 49/49，新增加完整猫体/气泡/挂牌/动画/右键断言）；Python 全套 **105 项 104 通过 + 1 error**（既有 `test_screenshot_save_path...` 截图落盘/临时目录清理 `WinError 5` 环境问题，非本轮引入）。`node --check`、`git diff --check` 通过。
+- **文档/版本**：README.md、doc/README_EN.md 已同步整只宠物/气泡/挂牌/减少动态描述；本轮未升版本、未发布、未提交；未覆盖点与上一轮相同（无稳定行键、复杂自定义控件、后台鼠标约5s、长页默认监测、server.py 待重启）。
+
+---
+
+# 最新接续状态 (2027-01-01 14:31)
+
+- **核心进展**：在 0.1.36 源码上修复虚拟行误写、同页按键误报与导航回执，补了两类控件识别，更新页面提示条。已同步 `README.md`、`doc/README_EN.md`；未升版本、未发布。证据：[修复前深测](CDP-深度实测-20270101.md) → [扩展重载后真机验收](CDP-修复真机验收-20270101.md)。
+- **`semantic.js`**：旧版只凭节点和控件特征认目标，同名输入框被复用时 4/4 写错行。现将控件及祖先的显式记录键（`data-row-key`、`data-row-id`、`data-record-id`、`data-item-id`、`data-id`、`data-key`）纳入引用校验；写前发现换键，旧 `ref` 的 `fill` 返回 `stale`，不写入。同页 `press` 未确认目标收到匹配的可信 `keydown` 返回 `unverified`，先查结果，不补按。可识别可见 `role="option"`；透明原生单选下拉框仅在启用、覆盖关联标签的独立可见文字且文字处可命中它时才放行。
+- **`content.js`**：原创矢量小猫“摸摸小猫”收到可信点击后眯眼、冒爱心（设定 700 ms，后台可能延迟），不触发接管。独立暂停/恢复按钮用双竖线/播放图标，宽 80 px、高至少 44 px；视口 ≤160 px 隐藏猫。原生操作预览高亮改为等动作回执，失败、未确认或暂停时清除，无回执 20 秒兜底；没改后台鼠标速度。
+- **`server.py`**：扩展导航不再沿用发起瞬间的旧地址，成功时 `data.url` 取自最后一次就绪探测。顶层 `http_status` 只取匹配当前地址的导航计时记录；同址重载、仅片段变化或无法确认时为 `null`。`success` 表示文档就绪，403 也可能就绪，不代表业务可用。
+
+## 验证与生效范围
+- **本轮离线回归**：按 README 命令运行 `node --test --test-isolation=none tests/*.test.js`，**201/201 通过**；项目 `.venv/Scripts/python.exe -B` 发现 `tests/test*.py`，**104/105 通过，1 error**。另跑 `tests/test_server.py` 中名称匹配 `*navigat*` 的 **8/8 通过**（已含在全套中），覆盖旧地址、403、未知状态、同址/片段、超时与不重发等。
+- **已知环境问题**：`tests/test_server.py:695` 的截图落盘用例 `test_screenshot_save_path_writes_real_png_and_returns_image_block` 先在第 701 行报 `raw.isError=True`，随后清理 `TemporaryDirectory` 遭 `PermissionError: [WinError 5]`。本轮新增 `tmpa2b3pepb` 目录仍在，未强删；截图落盘不能算通过。
+- **真机已验**：验收代理已重载扩展；两份扩展源码指纹与验收记录一致。后台 Chrome 证实两种换键拒写、稳定行可写、按键正反回执、普通 option 与 Wikipedia 透明语言框识别、鼠标/键盘摸猫、窄屏布局、真实暂停后截图被拒。触摸超时，未真人点击“恢复 AI”；重载清理不算恢复验收。高亮等待回执有 Node 测试，未单独真机计时。
+- **尚未生效**：验收时 Python 主桥未重启，真机导航仍返回上一地址且无 `http_status`，只验证了新源码和离线测试。重载扩展不能更新 `server.py`。
+
+## 下一步
+- [ ] 重启加载当前 `src/` 的 Python MCP/主桥，复验普通导航、403、同址重载和仅改片段，核对实际地址、`http_status` 与页面内容；安排真人点恢复、触摸和慢点击高亮复验。
+- [ ] 无稳定记录键或不同记录复用同一键时仍可能错写，重要操作前后核对行身份。Element Plus 等复杂自定义组件仍可能漏识别，未重验弹层可点性；后台鼠标约 5 秒、长页监测开销均未优化。
+
+---
+
+# 最新接续状态 (2027-01-01 13:54)
+
+- CDP Bridge 后台深测：公开页 Wikipedia、Element Plus、RFC 9110、示例站及内存测试页。完整取证与复测方法见 [深度实测报告](CDP-深度实测-20270101.md)。只记录，不改产品代码；测试标签已关闭。
+- 最优先：列表复用同名输入节点时，4/4 次写入了下一条记录却返回 success；替换节点或改名能拦截。另有后台 press 回执未验证收件、4 次导航 data.url 均为上一地址。复核入口：semantic.js:238、460、573；background.js:191；server.py:710。
+- 性能：6 次后台鼠标操作中位 5.25 s，2 次 unverified；长文档只读计数关闭监测后中位 64～66 ms，默认 1001～1741 ms。未做前台对照。后续若授权修复，先补记录身份与实际收件的回归，再处理导航回执和性能。
+
+---
+
 # 版本三处同步 + 项目规则文件 (2026-12-30 23:40)
 
 - 背景：0.1.36 发布时只升了 pyproject（服务器端），manifest 仍 0.1.35，用户重载扩展后版本不符；且 README.md / doc/README_EN.md 版本串自 0.1.31 起多轮未跟。
@@ -238,3 +307,11 @@
 - 实测：重载后 2.3s 竞态窗口内开页签，首个操作即自动修复 HUD 并显示新蒙层（.tmp-hud-review/final.png；MAIN world 读不到隔离世界的 guard 标记属正常）。
 - 新增 Node 测试 `hud send without a receiver re-injects...`（harness executeResult 需对 files 注入调用放行）；Node 170/170。manifest 版本 0.1.31 → 0.1.32。
 - Python 离线 100/101（1 error 为环境性：DSH 沙箱 workspace 内临时目录写文件被 LBAC Low-Mandatory-Level deny 拦截，与本改动无关；诊断报告在 .agents/acl-recovery/）。已推送 GitHub：`71a52f0..1e0d1ba`（main）。用户实拍确认跳动蒙层渲染正常。
+
+---
+
+# PPT 技能安装与移除 (2026-12-31 13:05)
+
+- 应用户要求安装 zhouxing-ppt-skill 与 lanshu-html-ppt-templates 两个技能到 `~/.agents/skills/`，并用两技能各生成一套自我介绍演示（outputs/ 下 lanshu 11 页已全链路验收，zhouxing 9 页打包完成、验收中断）。
+- 用户中止任务并要求删除：两技能目录已删（技能目录已确认消失），两套演示产物保留在 `outputs/lanshu-html-ppt-intro` 与 `outputs/zhouxing-ppt-skill-intro`，是否删除待用户定。
+- 环境备忘：lanshu 的 deck.py validate 在 Windows 需 `PYTHONUTF8=1`（管道默认 GBK 会崩）；cdp-bridge 截图/键盘事件必须显式带 tab_id，否则打到活动标签页。

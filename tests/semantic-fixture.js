@@ -68,7 +68,7 @@ class FakeElement {
       event.target = this;
       let root = this.ownerDocument;
       while (root?.host) root = root.host.ownerDocument;
-      root?.emit?.(event.type, this);
+      root?.emit?.(event.type, this, event);
     }
     this.onEvent?.(event);
     if (event.type === 'click' && this.onClick) this.onClick(event);

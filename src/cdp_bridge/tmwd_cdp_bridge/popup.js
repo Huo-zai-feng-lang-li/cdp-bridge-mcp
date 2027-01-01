@@ -6,6 +6,7 @@ const DEFAULT_CONFIG = {
 
 document.addEventListener('DOMContentLoaded', () => {
   bindPauseControl();
+  bindPetControl();
   document.getElementById('saveBridge').addEventListener('click', saveBridgeConfig);
   document.getElementById('genToken').addEventListener('click', generateToken);
   document.getElementById('toggleBadge').addEventListener('click', toggleBadge);
@@ -15,6 +16,60 @@ document.addEventListener('DOMContentLoaded', () => {
   loadBridgeConfig();
   loadBadgeState();
 });
+
+async function bindPetControl() {
+  const pets = globalThis.__cdpBridgePets;
+  const group = document.getElementById('pets');
+  const choices = group.querySelectorAll('input[name=petId]');
+  const style = document.createElement('style');
+  style.textContent = pets.css;
+  document.head.appendChild(style);
+  let saved;
+  const select = id => {
+    saved = pets.normalize(id);
+    for (const radio of choices) radio.checked = radio.value === saved;
+  };
+  for (const radio of choices) {
+    radio.after(pets.createFace(radio.value));
+  }
+  const sound = document.getElementById('chainSound');
+  try {
+    const stored = await chrome.storage.local.get(['petId', 'chainSound']);
+    select(stored.petId);
+    sound.checked = stored.chainSound !== false;
+  } catch (_) {
+    document.getElementById('state').textContent = '宠物偏好读取失败，请重新打开弹窗';
+    return;
+  }
+  group.disabled = false;
+  sound.addEventListener('change', async event => {
+    if (!event.isTrusted) return;
+    sound.disabled = true;
+    try {
+      await chrome.storage.local.set({ chainSound: sound.checked });
+    } catch (_) {
+      sound.checked = !sound.checked;
+      document.getElementById('state').textContent = '铁链声设置保存失败，请重试';
+    } finally { sound.disabled = false; }
+  });
+  let revision = 0;
+  group.addEventListener('change', async event => {
+    const radio = event.target;
+    if (!event.isTrusted || radio.name !== 'petId' || !radio.checked) return;
+    const petId = pets.normalize(radio.value);
+    const version = ++revision;
+    const state = document.getElementById('state');
+    try {
+      await chrome.storage.local.set({ petId });
+      saved = petId;
+      if (version === revision) state.textContent = '操作宠物已更新';
+    } catch (_) {
+      if (version !== revision) return;
+      select(saved);
+      state.textContent = '宠物偏好保存失败，请重试';
+    }
+  });
+}
 
 async function requestPauseState(request) {
   const response = await chrome.runtime.sendMessage(request);
