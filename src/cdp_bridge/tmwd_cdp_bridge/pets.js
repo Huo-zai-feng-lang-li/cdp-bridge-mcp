@@ -171,10 +171,10 @@
 
   function drawLeg(parent, name, d, joint, fringe, band) {
     const leg = add(parent, 'g', name);
-    path(leg, null, d, 'none', wine, 16);
-    path(leg, null, d, 'none', amber, 12);
-    path(leg, null, d, 'none', gold, 8);
-    path(leg, null, d, 'none', '#ffe682', 3);
+    path(leg, null, d, 'none', wine, 19.2);
+    path(leg, null, d, 'none', amber, 14.4);
+    path(leg, null, d, 'none', gold, 9.6);
+    path(leg, null, d, 'none', '#ffe682', 3.6);
     path(leg, 'dragon-cuff', fringe, vermilion, wine, 1.7);
     const cuff = add(leg, 'g', 'dragon-shackle', { transform: band });
     path(cuff, 'dragon-steel', 'M-5 -9 Q0 -12 5 -9 L5 9 Q0 12 -5 9Z', steel, iron, 2.4);
@@ -256,9 +256,9 @@
     path(tail, null, 'M277 54 Q287 43 306 35 L294 46 Q312 47 323 40 Q313 51 290 51 Q296 56 306 57 Q289 56 286 54 L289 60 L278 57Z', gold, 'none');
     path(tail, null, 'M277 54 Q288 46 298 41 L290 48 Q303 49 315 45 Q306 50 287 51 L292 55 L284 54 L288 58 L278 57Z', ivory, 'none');
     drawLeg(haunch, 'dragon-far-hind', 'M230 97 Q263 91 262 111 L277 113', 'translate(285 113) scale(-.87 .87) rotate(7)', 'M258 111 Q254 120 263 125 Q261 121 264 119 Q266 122 271 122 Q267 119 267 113Z', 'translate(270 112) rotate(9)');
-    bend(haunch, 235, 98, 26, 21, 282, 55, 12, 6, 8);
-    bend(wave, 177, 41, 31, 28, 235, 98, 15, 12, 10);
-    bend(wave, 118, 108, 32, 31, 177, 41, 18, 15, 11);
+    bend(haunch, 235, 98, 26, 21, 282, 55, 14.4, 7.2, 8);
+    bend(wave, 177, 41, 31, 28, 235, 98, 18, 14.4, 10);
+    bend(wave, 118, 108, 32, 31, 177, 41, 21.6, 18, 11);
     chain(haunch, [270,49, 278,65], [248,63, 264,78], [240,84, 241,102, 266,115]);
     chain(wave, [161,33, 174,57], [189,30, 177,55], [220,57, 198,79], [234,84, 221,106], [122,87, 128,123], [128,62, 153,86]);
     const fetters = add(wave, 'g', 'dragon-fetters');
@@ -267,7 +267,7 @@
     lock(fetters, 'translate(193 88) rotate(14)');
     drawLeg(wave, 'dragon-hind', 'M210 86 Q218 106 243 116 L235 133', 'translate(232 133) rotate(-6)', 'M233 124 Q232 113 224 110 Q226 114 223 116 Q217 116 211 111 Q213 121 222 123 Q220 126 216 126 Q226 131 233 124Z', 'translate(237 123) rotate(-61)');
     drawLeg(body, 'dragon-far-front', 'M88 82 Q78 112 57 104', 'translate(62 104) scale(.85) rotate(3)', 'M78 104 Q75 97 68 94 Q70 98 68 101 Q63 99 60 93 Q58 101 62 104Z', 'translate(76 102) rotate(-8)');
-    bend(body, 69, 60, 22, 27, 118, 108, 20, 18, 8);
+    bend(body, 69, 60, 22, 27, 118, 108, 24, 21.6, 8);
     const reach = add(body, 'g', 'dragon-reach');
     drawLeg(reach, 'dragon-front', 'M96 95 Q114 126 89 125 L68 133', 'translate(66 135) rotate(-3) scale(1.03)', 'M79 129 Q87 135 101 133 Q98 137 94 138 Q100 143 108 142 Q101 148 87 142 Q88 145 93 147 Q77 145 79 129Z', 'translate(83 129) rotate(-20)');
     path(body, 'dragon-sheen', 'M119 100 l2 6 6 2 -6 2 -2 6 -2 -6 -6 -2 6 -2Z M176 30 l2 7 7 2 -7 2 -2 7 -2 -7 -7 -2 7 -2Z M244 90 l1 4 4 1 -4 2 -1 4 -2 -4 -4 -2 4 -1Z', '#fffbd5', '#f9950b', .65);

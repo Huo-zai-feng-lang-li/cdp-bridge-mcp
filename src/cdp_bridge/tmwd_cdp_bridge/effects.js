@@ -288,7 +288,8 @@
     const next=at(t-.004*trail), prev=at(t+.004*trail);
     p.angle=Math.atan2(prev.y-next.y,prev.x-next.x);
     p.r=scale*(1-.22*u-.53*u**5)*p.k;
-    p.nx=-Math.sin(p.angle)*p.r*20*sign; p.ny=Math.cos(p.angle)*p.r*20*sign;
+    const offset=p.r*24*sign;
+    p.nx=-Math.sin(p.angle)*offset; p.ny=Math.cos(p.angle)*offset;
     return p;
   }
 
