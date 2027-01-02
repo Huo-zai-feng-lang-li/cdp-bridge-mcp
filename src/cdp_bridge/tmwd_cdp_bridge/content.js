@@ -809,7 +809,8 @@
         const d=dimensions(); borrowed=true;
         place(d.x,d.top+(bottom?d.maxY:8),d,false);
       }
-      fire.release(); flight?.dock();
+      if(flight?.flying) flight.retarget();
+      else fire.release();
     }
     function resize() {
       finish(); restore(); flight?.dock();
@@ -830,7 +831,7 @@
     return { swap, avoid, restore, cancel:finish,
       blocked:e=>Boolean(press || (suppress && (e.detail>0 || e.pointerType))),
       get held(){ return !!press; }, get dragging(){ return !!press?.moved; },
-      release(){ if(borrowed){ restore(); flight?.dock(); } },
+      release(){ if(borrowed){ restore(); flight?.retarget(); } },
       dispose(){
         finish(); observer?.disconnect();
         window.removeEventListener('blur',blur); window.removeEventListener('resize',resize);
@@ -848,7 +849,7 @@
     if (flight) return flight.launch();
     const adult = pets.createLongDragon();
     if (window.Path2D) {
-      try { flight = globalThis.__cdpBridgeFlight?.mount(shadow, petBtn, adult); }
+      try { flight = globalThis.__cdpBridgeFlight?.mount(shadow, petBtn, adult, syncPets); }
       catch (_) { stopFlight(); }
     }
     if (flight) return flight.launch();
@@ -864,7 +865,9 @@
 
   function syncPets() {
     const hidden = document.visibilityState !== 'visible';
-    const dormant = hidden || reducedMotion?.matches || isPaused || pausePending || hudDisabled || !pillEl?.classList.contains('is-visible');
+    // The receipt can fade before a user-launched flight docks.
+    const dormant = hidden || reducedMotion?.matches || isPaused || pausePending || hudDisabled
+      || (!flight?.flying && !pillEl?.classList.contains('is-visible'));
     for (const el of [pillEl, frameEl, spotlightEl]) el?.classList.toggle('is-dormant', hidden || isPaused || pausePending);
     if (dormant) { resetFeedback(); positioning?.cancel(); stopFlight(); }
     if (positioning?.dragging) return;

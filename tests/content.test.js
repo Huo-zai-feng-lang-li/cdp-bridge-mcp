@@ -656,6 +656,61 @@ test('one trusted click draws a long dragon, then docks back to the same calf wi
   assert.deepEqual(p.runtimeSent, [{ cmd: 'hud_pause_get' }]);
 });
 
+test('a manual dragon finishes its flight even if the AI result fades before landing', () => {
+  for (const phase of ['working', 'success', 'error']) {
+    const p = canvasPage();
+    p.init({});
+    p.sendHud({ phase: 'start' });
+    if (phase === 'success') {
+      p.sendHud({ phase: 'end', outcome: 'success' });
+      p.advance(2700); // Tap with only 200 ms left on the result.
+    }
+    const pet = p.part('pet');
+    for (const type of ['pointerdown', 'pointerup', 'click']) {
+      pet.emit(type, { isTrusted: true, clientX: 340, clientY: 50 });
+    }
+    const canvas = p.part('flight');
+    assert.ok(canvas?.paints);
+    if (phase !== 'success') p.sendHud({ phase: 'end', outcome: phase === 'error' ? 'error' : 'success' });
+    p.advance(2400); p.frame(0);
+    assert.ok(p.part('fire') && p.part('chains'), 'a late tap still gets the full breath');
+    const painted = canvas.paints;
+    p.advance(4249); p.frame(0);
+    assert.equal(p.document.title, 'Fixture');
+    assert.ok(!p.part('pill').classList.contains('is-visible'));
+    assert.ok(p.part('flight') === canvas && canvas.paints > painted, phase);
+    p.frame(1); // 1650 ms breath + 4800 ms travel + 200 ms retraction.
+    assert.equal(p.part('flight'), null);
+    assert.ok(!pet.classList.contains('is-roaming'));
+    assert.equal(p.frames.size, 0);
+    assert.equal(p.timers.size, 0);
+  }
+});
+
+test('receipt avoidance and restore keep the original flight without hiding the next operation', () => {
+  const p = canvasPage();
+  p.init({});
+  p.sendHud({ phase: 'start' });
+  const pet = p.part('pet'), pill = p.part('pill');
+  pet.emit('keydown', { key: 'ArrowRight', isTrusted: true });
+  const origin = pill.style.translate;
+  pet.emit('click', { isTrusted: true });
+  const canvas = p.part('flight');
+  p.sendHud({ phase: 'end', outcome: 'success', bounds: { x: 350, y: 25, width: 18, height: 18 } });
+  assert.notEqual(pill.style.translate, origin);
+  assert.ok(canvas && p.part('flight') === canvas);
+  p.advance(800); p.frame(0);
+  assert.equal(pill.style.translate, origin);
+  assert.ok(p.part('flight') === canvas);
+  p.advance(2200); p.frame(0);
+  assert.ok(!pill.classList.contains('is-visible'));
+  p.sendHud({ phase: 'start' });
+  assert.ok(p.part('flight') === canvas);
+  p.advance(3650); p.frame(0);
+  assert.equal(p.part('flight'), null);
+  assert.ok(pill.classList.contains('is-working'));
+});
+
 test('missing Path2D or a missing 2D context briefly reveals the adult SVG then restores the same calf', () => {
   for (const p of [page(), canvasPage(false)]) {
     p.init({});

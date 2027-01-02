@@ -1,3 +1,14 @@
+# 最新接续状态 (2027-01-02 18:59)
+
+- **修复**：手动点击小金牛化龙后，AI 结束不再截断喷火或穿屏游动。旧版 `content.js` 的结果提示淡出会经 `syncPets` 销毁飞行，且操作目标与宠物重叠时，自动避让/复位直接 `dock()`；旧版实测提示消失后 3.3 s 采样已无画布。
+- **改动**：`src/cdp_bridge/tmwd_cdp_bridge/content.js` 允许手动飞行独立于提示可见性；`effects.js` 在原 6650 ms 的落地帧通知清理，目标避让只平滑修正返程停靠点与尾部弯曲方向。AI 计数、提示、标题时序与暂停/隐藏/禁用/换宠/减少动态/手动移动等显式中止保持原样。中英文 README 同步。
+- **验证**：`tests/content.test.js` 新增两例原版均失败、新版通过，覆盖操作结束、成功尾段再点、失败、回执避让/复位和后续操作。扩展全量 272/272、Python 离线 110/110、三份脚本语法和差异检查通过。后台 Chrome 合成页用真实点击、实际 Canvas、模拟操作消息及受控时钟对照：修复后 3300/4630/5900/6649 ms 原画布仍有像素，6650 ms 收回，剩余帧为 0。未测试前台实际帧率。
+- **生效**：已重载扩展并确认新后台页面注入；旧页面需刷新，临时验收页已关。未改发布版本、未提交。15:45 旧审计第 ① 项已解决，其余问题不在本次范围。
+- **协作能力**：已在 profile 启用 `@deepseek-ai/dsh-tool-subagent-control`（原为禁用，导致旧主会话没有 `interrupt_agent`，只能靠会话面板手动停止）。新开会话才会注册该工具；旧会话工具集已固定，不能中途获得。
+- **Profile 开关**：258 条记录中 27 条 `enabled:false`，多数已被当前 agent preset 重新提供（pwsh、文件读写、web、todo、subagent、skill 均可用），不算缺失。真正关闭的是可选功能包：voice-input、read-aloud、auto-review、cot-translation、badge-skill、terminal、liveshare、session-search、tool-worktree、timeline、forge、office-frame-forwarding、client-ui-exec-host、inspector-profile、cua-mcp、acp-app、headless、sdk-app/minimal/preset；subagent-claude-code/codex 未安装。此外 `tool-plugin-manager`、`fs-observation-policy`、`compaction-basic`、`command-compact`、`plan-mode`、`agent-instructions`、`tool-registry-ptc`、`tool-session-control`、`workspace-dependencies` 等行关闭。
+
+---
+
 # 最新接续状态 (2027-01-02 16:04 · 发布 v0.1.42)
 
 - **本轮**：按用户要求派 `deepseek-official/gpt-6.3-astra`（Max）完成长龙加粗。静态 SVG：四段 bend radius `12/15/18/20 → 14.4/18/21.6/24`，tip `6/12/15/18 → 7.2/14.4/18/21.6`，腿部描边 `16/12/8/3 → 19.2/14.4/9.6/3.6`；飞行画布：`effects.js` 躯干法线系数 `20 → 24`（约 +20%）。头尾贴图、四爪/拇指、云雷锚点、画布预算、lean 与 API 未变。

@@ -26,6 +26,7 @@
   function pathFor(w, h, anchor) {
     const x = (anchor.left + anchor.right)/2, y = (anchor.top + anchor.bottom)/2;
     const mirror = x < w*.34, below = y > h*.56;
+    let dockY = y, bend = below ? -1 : 1;
     const sign = mirror ? -1 : 1;
     const size = (anchor.right-anchor.left)/108;
     const room = mirror ? w-x : x;
@@ -39,7 +40,7 @@
       const k = 1/(1-z), lift = 1-(1-u)**11;
       const reach = u*(span-neck) + neck*lift;
       const wave = scale*(37*Math.sin(sweep*u) + 43*lift);
-      const depth = y + (below?-1:1)*wave;
+      const depth = dockY + bend*wave;
       const edge = Math.min(h/3,49*scale);
       return { x:x - sign*reach, y:clamp(depth,edge,h-edge), z, k };
     }
@@ -47,6 +48,16 @@
     const endpoint = (t,a,b,z) => [t, .5+(a/w-.5)*(1-z), .5+(b/h-.5)*(1-z), z];
     const points = [endpoint(0,x,y,.17), ...route.map(([t,a,b,c]) => [t,mirror?1-a:a,below?1-b:b,c]),
       endpoint(1-trail,tail.x,tail.y,tail.z)];
+    // Move only the return knot and dock, bending the tail back into the viewport.
+    function redirect(rect) {
+      const from = dockY, to = (rect.top+rect.bottom)/2;
+      const initial = bend, final = to > h*.56 ? -1 : 1;
+      return t => {
+        dockY = lerp(from,to,t); bend = lerp(initial,final,t);
+        const end = dock(1);
+        points[points.length-1] = endpoint(1-trail,end.x,end.y,end.z);
+      };
+    }
     function at(t) {
       if (t <= 0) return dock(-t/trail);
       if (t >= 1-trail) return dock((1-t)/trail);
@@ -54,7 +65,7 @@
       return { x:w*(.5+(a-.5)*k), y:h*(.5+(b-.5)*k), z, k, t };
     }
     // Anchor the unfurl to the same mouth as the fire jet, not the centre of the head.
-    return { at, scale, sign, size, mouthX:x+sign*39*size, mouthY:y+15*size };
+    return { at, scale, sign, size, redirect, mouthX:x+sign*39*size, get mouthY() { return dockY+15*size; } };
   }
 
   function texture(w,h,draw) {
@@ -484,7 +495,7 @@
   // The 1.65s fire jet is fixed to the button. Leave only after it fades.
   const unfold=280, hold=1650, travel=4800, retract=200, duration=hold+travel+retract;
 
-  function mount(shadow, pet, face) {
+  function mount(shadow, pet, face, onFinish) {
     const host=shadow?.host;
     if (!window.Path2D || !host?.classList || !shadow.appendChild || !pet?.classList || !pet.getBoundingClientRect) return null;
     const canvas=document.createElement("canvas");
@@ -500,6 +511,7 @@
     canvas.style.cssText="position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
     let path, frame=null, warmup=null, start=0, last=0, rollAt=-1, quality=52, slow=0;
     let stopped=false, width=0, height=0, dirty=null;
+    let landing=null;
     let paintFire=null;
     function burn(layer,targets) {
       paintFire=null;
@@ -524,6 +536,7 @@
       if (frame!==null) window.cancelAnimationFrame(frame);
       if (warmup!==null) window.cancelIdleCallback?.(warmup);
       frame=warmup=null;
+      landing=null;
       paintFire=null;
       canvas.remove(); canvas.width=canvas.height=1;
       host.classList.remove("is-cruising","is-lean");
@@ -532,10 +545,16 @@
     function destroy() {
       dock(); stopped=true;
     }
+    function retarget() {
+      if (frame===null) return;
+      const at=Math.max(hold+travel*(1-trail),performance.now()-start);
+      landing={ at, move:path.redirect(pet.getBoundingClientRect()) };
+    }
     function render(elapsed,roll=0) {
       if (dirty) c.clearRect(...dirty);
       const progress=clamp((elapsed-hold)/travel,0,1);
       const growth=lerp(.3,1,smooth(clamp(Math.min(elapsed/unfold,(duration-elapsed)/retract),0,1)));
+      if (landing && elapsed>landing.at) landing.move(smooth((elapsed-landing.at)/(duration-landing.at)));
       // Contraction around a point inside the dirty bounds keeps every pixel inside them.
       if (growth<1) {
         c.save(); c.translate(path.mouthX,path.mouthY); c.scale(growth,growth);
@@ -556,7 +575,7 @@
       if (!canvas.isConnected || document.visibilityState!=="visible") return dock();
       try {
         const elapsed=now-start;
-        if (elapsed>=duration) return dock();
+        if (elapsed>=duration) { dock(); onFinish?.(); return; }
         // Keep 90 Hz native; skip alternate frames at 120/144 Hz.
         if (last && now-last<10) { frame=window.requestAnimationFrame(tick); return; }
         if (last && now-last>25 && ++slow>=3 && quality>32) {
@@ -595,7 +614,7 @@
         if (!puffArt && window.requestIdleCallback) warmup=window.requestIdleCallback(warm,{timeout:1200});
       } catch (_) { dock(); }
     }
-    return { launch, burn, dock, destroy, get flying() { return frame!==null; } };
+    return { launch, burn, retarget, dock, destroy, get flying() { return frame!==null; } };
   }
   globalThis.__cdpBridgeFlight={ mount };
 })();
