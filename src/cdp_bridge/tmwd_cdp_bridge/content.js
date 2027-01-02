@@ -329,8 +329,6 @@
     :host(.is-cruising) .hud-wave::before, :host(.is-cruising) .hud-dot * { animation: none !important; }
     :host(.is-cruising) .hud-frame .hud-wave::before { content: none; }
     :host(.is-lean) .hud-chains:not(.is-clashing) { --chain-rise: 0px; --chain-fall: 0px; }
-    :host(.is-lean) .hud-scorch::before, :host(.is-lean) .fire-lick { animation: none; }
-    :host(.is-lean) .hud-scorch::before { content: none; }
     :host(.is-lean) .hud-wave::before { content: none !important; }
     .hud-stage:has([data-pet="sheep"]) { width: min(154px, calc(100vw - 24px)); }
     .hud-pet.is-roaming .ox-calf > :not(.ox-charm) { visibility: hidden; }
@@ -581,21 +579,23 @@
         if (el.isContentEditable || el.closest(blocked) || el.querySelector(blocked)) continue;
         if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
         if (targets.some(({ rect: b }) => b.left < r.right && r.left < b.right && b.top < r.bottom && r.top < b.bottom)) continue;
-        targets.push({ el, rect: r });
+        const radius = parseFloat(window.getComputedStyle?.(el).borderTopLeftRadius) || 0;
+        targets.push({ el, rect: r, radius: Math.min(radius, r.width/2, r.height/2) });
         if (targets.length === 6) return targets;
       }
     }
     return targets;
   }
 
-  function charElement(el) {
-    // Compose with the site's transforms. Never commit styles or cancel someone else's animation.
+  function charElement({ el, delay, origin, rect }) {
+    // Add a shallow heat curl without detaching the element from the flame front.
+    const tilt = origin < rect.width/2 ? 1 : -1;
     return el.animate([
-      { filter: 'none', transform: 'none', opacity: 1 },
-      { filter: 'sepia(1) saturate(6) brightness(.72)', transform: 'skewX(-2deg)', opacity: .95, offset: .28 },
-      { filter: 'sepia(1) brightness(.19) contrast(1.55)', transform: 'perspective(500px) rotateX(19deg) skewX(4deg) scale(.91)', opacity: .66, offset: .57 },
-      { filter: 'none', transform: 'none', opacity: 1 },
-    ], { duration: 1760, delay: 520, easing: 'ease-in-out', composite: 'accumulate' });
+      { filter: 'none', transform: 'none' },
+      { filter: 'sepia(.62) saturate(1.7) brightness(1.15)', transform: `skewX(${-tilt*.55}deg)`, offset: .16 },
+      { filter: 'sepia(.85) brightness(.77) contrast(1.12)', transform: `perspective(850px) rotateX(4deg) skewX(${tilt*.85}deg) scale(.992)`, offset: .54 },
+      { filter: 'none', transform: 'none' },
+    ], { duration: 1680, delay, easing: 'ease-in-out', composite: 'accumulate' });
   }
 
   function createChainRig() {
@@ -680,6 +680,7 @@
       clearTimeout(timer);
       timer = null;
       if (!layer) return;
+      flight?.burn(null);
       for (const animation of scorches.splice(0)) animation.cancel();
       chains.stop();
       window.removeEventListener('scroll', stop, true);
@@ -693,9 +694,10 @@
       if (!allowed() || layer) return;
       try {
         const targets = scorchTargets();
-        layer = pets.createFire(petBtn.getBoundingClientRect(), targets.map(t => t.rect), petBtn.classList.contains('is-mirrored'));
-        for (const { el } of targets) {
-          try { scorches.push(charElement(el)); } catch (_) {} // The overlay also works without WAAPI.
+        layer = pets.createFire(petBtn.getBoundingClientRect(), targets, petBtn.classList.contains('is-mirrored'));
+        if (flight?.flying) flight.burn(layer, targets);
+        for (const hit of targets) {
+          try { scorches.push(charElement(hit)); } catch (_) {} // The overlay also works without WAAPI.
         }
         chains.strike();
         shadow.appendChild(layer);

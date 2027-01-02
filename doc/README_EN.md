@@ -8,19 +8,19 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-Browser%20Bridge-green)](https://modelcontextprotocol.io/)
-[![Version](https://img.shields.io/badge/version-0.1.39-blue)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
+[![Version](https://img.shields.io/badge/version-0.1.40-blue)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 [![GitHub](https://img.shields.io/badge/GitHub-Huo--zai--feng--lang--li%2Fcdp--bridge--mcp-black)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 
 </div>
 
 <p align="center">A bridge service between MCP clients and real browser sessions. Through a Chromium extension it reuses already-open pages, login state and rendered results, so AI clients can read pages, operate controls, execute JavaScript, take screenshots and navigate.</p>
 
-<p align="center"><a href="../README.md">中文</a> | English · Current version: 0.1.39</p>
+<p align="center"><a href="../README.md">中文</a> | English · Current version: 0.1.40</p>
 
 ## Why CDP Bridge MCP
 
 - **Reuse your logged-in session**: drive tabs that are already open and signed in inside your current Chrome / Chromium browser, reusing existing cookies, page state and rendered results. No cookie export, re-login or account migration.
-- **Small extension, no bundled browser**: the v0.1.39 extension package is about 200 KB and runs in the browser you already use. No Selenium / Playwright, no extra headless browser download and no remote-debugging port.
+- **Small extension, no bundled browser**: the v0.1.40 extension package is about 200 KB and runs in the browser you already use. No Selenium / Playwright, no extra headless browser download and no remote-debugging port.
 - **Fewer tokens for models**: `browser_scan` returns simplified HTML or plain text; `browser_observe` returns structured controls (role, name, state, bounds and short-lived refs). Everyday reading, clicking and filling use DOM semantics instead of image recognition.
 - **One bridge, multiple concurrent clients**: several MCP clients can share the local master bridge, with requests isolated by ID and scoped to tabs. Local benchmark (Chrome, two test tabs, 24 concurrent requests × 3 rounds): 72/72 correct, per-round median latency 78–119 ms; hot control discovery on a 3,200-node page took about 11–17 ms.
 - **Local and safe by default**: the bridge communicates over loopback only; browser dialogs are non-blocking and cancel by default instead of confirming on your behalf. Connect only MCP clients you trust.

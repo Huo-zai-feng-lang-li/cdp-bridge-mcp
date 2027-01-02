@@ -608,6 +608,8 @@ function canvasPage(hasContext = true) {
       save() {}, restore() {}, setTransform() {}, translate() {}, scale() {}, rotate() {},
       fill() {}, stroke() {}, arc() {}, beginPath() {}, lineTo() {}, closePath() {}, fillRect() {}, clearRect() {},
       createLinearGradient: gradient, createRadialGradient: gradient,
+      createImageData: (width, height) => ({ width, height, data: new Uint8ClampedArray(width*height*4) }),
+      putImageData(image) { el.image = image.data.slice(); },
       drawImage() { el.paints = (el.paints || 0) + 1; },
     } : null;
     return el;
@@ -1797,10 +1799,11 @@ test('the pet breathes, blinks and sways with restrained stateful motion and red
 });
 
 function fireFixture(opts = {}) {
-  const p = page(content, undefined, opts);
+  const p = opts.canvas ? canvasPage() : page(content, undefined, opts);
   p.init({});
   p.sendHud({ phase: 'start' });
   const samples = [], animations = [];
+  const pageAnimation = { cancelled: false, cancel() { this.cancelled = true; } };
   let probes = 0;
   p.document.elementFromPoint = () => samples[probes++ % samples.length];
   for (const [i, tag] of ['input','textarea','select','button','div','p','article',...Array(11).fill('li')].entries()) {
@@ -1813,6 +1816,7 @@ function fireFixture(opts = {}) {
       closest: selectors => i === 4 && selectors.includes('[contenteditable]') ? element : null,
       querySelector: selectors => i === 5 && selectors.includes('input') ? element : null,
       checkVisibility: () => i !== 6,
+      getAnimations: () => [pageAnimation, ...animations.filter(a => a.element === element)],
       animate(frames, options) {
         const animation = { element, frames, options, cancelled: 0, cancel() { this.cancelled++; } };
         animations.push(animation);
@@ -1824,11 +1828,11 @@ function fireFixture(opts = {}) {
   }
   samples.splice(5, 0, p.hud());
   const tap = () => p.part('pet').emit('click', { isTrusted: true, detail: 0 });
-  return { p, tap, animations, samples, probes: () => probes };
+  return { p, tap, animations, pageAnimation, samples, probes: () => probes };
 }
 
 test('a trusted breath hits six distinct visible non-editors and cancels exactly its own effects', () => {
-  const { p, tap, animations, samples, probes } = fireFixture();
+  const { p, tap, animations, pageAnimation, samples, probes } = fireFixture();
   const snapshot = () => samples.map(el => [el.parent === p.root, el.textContent, el.value, JSON.stringify(el.style)]);
   const before = snapshot(), root = p.hud().shadowRoot;
   const count = el => 1 + el.children.reduce((n, child) => n + count(child), 0);
@@ -1846,6 +1850,7 @@ test('a trusted breath hits six distinct visible non-editors and cancels exactly
   for (const [i, a] of animations.entries()) {
     assert.equal(a.element.localName, 'li');
     assert.ok(a.options.duration < 2000 && !a.options.fill);
+    assert.equal(a.options.composite, 'accumulate');
     assert.match(a.frames[2].filter, /brightness/);
     assert.match(a.frames[2].transform, /rotateX/);
     const { left, top, width, height } = a.element.getBoundingClientRect();
@@ -1858,11 +1863,55 @@ test('a trusted breath hits six distinct visible non-editors and cancels exactly
   assert.equal(p.part('fire'), fire);
   assert.ok(p.part('pet').classList.contains('is-flipping'));
   assert.equal(animations.length, 6);
-  p.advance(2250);
+  p.advance(2249);
+  assert.equal(p.part('fire'), fire);
+  p.advance(1);
   assert.equal(p.part('fire'), null);
   assert.ok(animations.every(a => a.cancelled === 1));
+  assert.equal(pageAnimation.cancelled, false);
   assert.deepEqual(snapshot(), before);
   assert.equal(count(root), steady);
+});
+
+test('manual fire: six targets ignite in waves and finish within one breath', () => {
+  const { tap, animations } = fireFixture();
+  tap();
+  assert.equal(animations.length, 6);
+  for (const { options: { delay, duration } } of animations) {
+    assert.ok(Number.isFinite(delay) && delay > 0);
+    assert.ok(Number.isFinite(duration) && duration > 0);
+    assert.ok(delay + duration <= 2650);
+  }
+  const delays = animations.map(a => a.options.delay);
+  assert.ok(new Set(delays).size >= 3, `expected staggered ignition, got ${delays} ms`);
+});
+
+test('manual fire: without WAAPI the dragon still paints, then stops cleanly on pause', () => {
+  const { p, tap, samples, animations } = fireFixture({ canvas: true });
+  for (const el of samples) { delete el.animate; delete el.getAnimations; }
+  tap();
+  assert.equal(animations.length, 0);
+  const marks = byClass(p.part('fire'), 'hud-scorch');
+  assert.equal(marks.length, 6);
+  assert.ok(marks.every(mark => mark.findByClass('fire-lick')));
+  assert.equal(p.frames.size, 1);
+  const canvas = p.part('flight'), painted = canvas.paints;
+  for (let i=0; i<16; i++) p.frame(18);
+  assert.ok(canvas.paints > painted);
+  const beam = p.part('fire').findByClass('fire-beam');
+  assert.ok(beam.image.some(Boolean));
+  const flame = marks[0].findByClass('fire-lick');
+  assert.equal(flame.image, undefined, 'nothing burns ahead of the jet');
+  p.frame(825);
+  const first = flame.image;
+  assert.ok(first.some(Boolean));
+  p.frame(55);
+  assert.ok(first.some((v,i) => flame.image[i] !== v), 'heat moves even while the dragon holds its pose');
+  assert.equal(p.frames.size, 1);
+  p.sendHud({ paused: true });
+  assert.equal(p.part('fire'), null);
+  assert.equal(p.part('flight'), null);
+  assert.equal(p.frames.size, 0);
 });
 
 test('work, hover, focus changes and receipts never trigger full-screen effects or sample the page', () => {
@@ -1887,7 +1936,7 @@ test('manual fire: pause, navigation, storage, motion or scroll restore on cance
   for (const stop of [p => p.sendHud({ paused: true }), p => p.visibility('hidden'), p => p.choose('sheep'),
     p => p.disabled(true), p => p.window.emit('pagehide', { isTrusted: true }), p => p.window.emit('scroll'),
     p => { p.motion.matches = true; p.motion.emit('change'); }]) {
-    const { p, animations, tap } = fireFixture();
+    const { p, animations, pageAnimation, tap } = fireFixture();
     tap();
     p.sendHud({ phase: 'end', outcome: 'unverified' });
     assert.equal(animations.length, 6);
@@ -1896,6 +1945,7 @@ test('manual fire: pause, navigation, storage, motion or scroll restore on cance
     stop(p);
     assert.equal(p.part('fire'), null);
     assert.ok(animations.every(a => a.cancelled === 1));
+    assert.equal(pageAnimation.cancelled, false);
     assert.ok(!p.window.listeners.some(x => (x.type === 'scroll' || x.type === 'resize') && x.callback.name === 'stop'));
     assert.equal(p.window.listeners.filter(x=>x.type==='resize').length,1,'one placement observer, no orphaned fire handlers');
   }

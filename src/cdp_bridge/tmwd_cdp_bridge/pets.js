@@ -421,18 +421,22 @@
     return overlay;
   }
 
-  // One compound silhouette per colour; no per-flame timers or animated DOM particles.
-  function fireline(parent, name, count) {
-    const fire = add(parent, 'svg', name, { viewBox: `0 0 ${count*100} 56`, preserveAspectRatio: 'none' });
-    let coals = '', flare = '', sparks = '';
-    for (let i = 0; i < count; i++) {
-      const x = i*100;
-      coals += `M${x} 56 v-10 q9 -4 3 -16 q11 8 10 16 c15 -11 -4 -24 13 -37 q-4 13 7 20 q6 -6 5 -9 q6 7 1 17 q14 -9 7 -34 c19 14 6 25 15 32 q4 -6 3 -14 q11 8 7 21 c16 -12 2 -20 16 -28 q-3 14 7 20 l6 12 v10Z`;
-      flare += `M${x} 56 v-6 q15 9 20 -11 q3 4 2 9 q9 -7 1 -23 q11 9 8 18 l6 -5 q3 6 1 11 q15 -11 12 -30 q8 13 4 25 l8 -6 l1 10 q9 -2 13 -11 q-1 8 4 13 l6 -18 q0 14 14 18 v6Z`;
-      sparks += `M${x+9} 23 l4 -8 -1 7Z m22 -10 l5 -7 -1 6Z m32 1 l-2 -8 5 6Z m20 11 l4 -9 1 5Z`;
+  // Aim at a real surface near the natural arc, then propagate out from the impact.
+  function aimFire(x, y, sign, targets) {
+    const dx = sign * Math.min(310, (sign > 0 ? window.innerWidth-x : x)*.52);
+    const dy = (y > window.innerHeight/2 ? -1 : 1) * Math.min(340, window.innerHeight*.4);
+    let tip = { x: x+dx, y: y+dy }, best = Infinity;
+    for (const { rect: r } of targets) {
+      const ty = r.top + Math.min(10, r.height*.22);
+      const tx = Math.max(r.left+r.width*.2, Math.min(r.right-r.width*.2, x+sign*Math.abs(ty-y)*.94));
+      // Prefer a forward diagonal so the jet clears the pause tag, even on narrow screens.
+      const steep = Math.max(0, .74*Math.abs(ty-y) - (tx-x)*sign);
+      const score = Math.hypot(tx-x-dx, ty-y-dy) + steep;
+      if (score >= best || Math.hypot(tx-x, ty-y) < 72 || (tx-x)*sign < -32) continue;
+      tip = { x: tx, y: ty };
+      best = score;
     }
-    path(fire, 'fire-coals', coals, '#e82c07', '#8c1909', .65);
-    path(fire, 'fire-gold', flare + sparks, '#ffcd27', '#ff7512', .9);
+    return tip;
   }
 
   function createFire(rect, targets, mirrored = false) {
@@ -440,30 +444,38 @@
     layer.className = 'hud-fire';
     layer.setAttribute('aria-hidden', 'true');
     layer.inert = true;
-    const x = rect.left + (rect.right-rect.left)*(mirrored ? .135 : .865);
-    const y = rect.top + (rect.bottom-rect.top)*.64;
-    const sign = y > window.innerHeight/2 ? -1 : 1;
-    const dx = mirrored ? -Math.min(490,x*.91) : Math.min(490,(window.innerWidth-x)*.91);
-    const dy = Math.min(320,window.innerHeight*.42);
-    const beam = add(layer, 'svg', 'fire-beam', { viewBox: '0 0 500 180' });
-    beam.style.cssText = `left:${x}px;top:${y}px;width:${Math.hypot(dx,dy)}px;rotate:${sign*Math.atan2(dy,dx)}rad`;
-    path(beam, 'fire-smoke', 'M68 92 Q175 62 205 43 T271 32 Q300 7 331 22 Q369 -5 403 18 Q449 -1 481 39 L445 33 Q489 37 494 81 L412 113 Q470 120 492 163 Q445 135 399 157 Q355 181 316 151 Q280 172 233 133Z', '#351928a8', 'none');
-    path(beam, 'fire-shell', 'M-4 90 Q48 82 99 68 L70 81 C161 61 165 12 252 24 Q205 29 190 57 C265 29 344 -2 422 19 Q377 19 337 51 Q415 29 463 48 L416 54 Q472 60 500 99 Q451 78 424 94 Q474 106 487 131 Q421 110 404 128 Q437 128 454 160 Q405 139 374 148 C317 170 257 133 227 135 Q258 147 279 169 C191 147 171 102 82 105 L124 119 Q54 107 -4 94Z', '#de2007', '#9c1a0e', 2);
-    path(beam, 'fire-mantle', 'M0 90 Q113 82 196 47 L155 78 C252 55 263 23 373 24 Q309 37 291 62 Q374 39 414 48 L371 61 Q434 54 473 84 Q413 70 385 97 L455 115 Q393 104 350 124 L415 140 Q338 140 292 113 L318 136 C233 130 159 90 100 97 L142 108 Q50 92 0 94Z', '#ff7311', 'none');
-    path(beam, 'fire-core', 'M-5 90 Q133 89 212 62 L180 81 L304 45 L271 73 Q355 58 418 70 L370 83 L405 92 L326 98 L359 111 Q296 113 202 94 L241 115 Q144 92 -5 94Z', '#ffde31', 'none');
-    path(beam, 'fire-white', 'M-4 91 L171 86 L246 75 L235 84 L345 75 L283 91 L302 96 L234 91 L246 99 L166 92 L-4 94Z', '#fffbd1', 'none');
-    path(beam, 'fire-cinders', 'M57 73 l37 -13 -12 9Z M139 31 l39 -15 -16 11Z M242 12 l40 -12 -14 9Z M374 6 l20 -6 -1 6Z M421 28 l33 -5 -9 8Z M458 38 l29 4 -10 5Z M64 113 l41 8 -5 5Z M157 126 l49 27 -23 -6Z M284 149 l55 12 -15 5Z M392 166 l34 9 -17 1Z M442 150 l43 19 -11 -9Z', '#ffe77a', '#ff4809', 2);
-    const burns = document.createElement('div');
-    burns.className = 'fire-impacts';
-    for (const { left, top, width, height } of targets) {
+    const sign = mirrored ? -1 : 1, scale = (rect.right-rect.left)/108;
+    const x = (rect.left+rect.right)/2 + sign*39*scale, y = (rect.top+rect.bottom)/2 + 15*scale;
+    const tip = aimFire(x, y, sign, targets);
+    const length = Math.hypot(tip.x-x, tip.y-y);
+    const beam = document.createElement('canvas');
+    beam.className = 'fire-beam';
+    const breadth = Math.min(166, window.innerWidth*.29, length*.55);
+    const flip = (tip.y-y)*sign < 0 ? -1 : 1;
+    beam.style.cssText = `left:${x}px;top:${y}px;width:${length*1.1}px;height:${breadth}px;rotate:${Math.atan2(tip.y-y,tip.x-x)}rad;scale:1 ${flip}`;
+    layer.style.cssText = `--impact-x:${tip.x}px;--impact-y:${tip.y}px`;
+    layer.appendChild(beam);
+    const falloff = Math.min(420, Math.hypot(window.innerWidth,window.innerHeight)*.21);
+
+    // These short-lived records keep the overlay and the page animation on one clock.
+    for (const hit of targets) {
+      const { left, top, width, height } = hit.rect;
+      hit.origin = Math.max(width*.08, Math.min(width*.92, tip.x-left));
+      const distance = Math.hypot(left+hit.origin-tip.x, top+Math.min(10,height*.22)-tip.y);
+      hit.delay = Math.round(480 + 460 * (1-Math.exp(-distance/falloff)));
+      hit.rise = Math.round(Math.min(98, 24 + Math.sqrt(width*height)*.31, width*.78));
+      hit.pad = Math.round(Math.min(22, 6+hit.rise*.18));
       const mark = document.createElement('div');
       mark.className = 'hud-scorch';
       mark.style.cssText = `left:${left}px;top:${top}px;width:${width}px;height:${height}px`;
-      fireline(mark, 'fire-lick', Math.min(4, Math.ceil(width/120)));
-      burns.appendChild(mark);
+      mark.style.animationDelay = `${hit.delay}ms`;
+      const flame = document.createElement('canvas');
+      hit.flame = flame;
+      flame.className = 'fire-lick';
+      flame.style.cssText = `left:-${hit.pad}px;bottom:-${hit.pad}px;width:${width+2*hit.pad}px;height:${height+hit.rise+hit.pad}px`;
+      mark.appendChild(flame);
+      layer.appendChild(mark);
     }
-    layer.appendChild(burns);
-    fireline(layer, 'fire-front', 9);
     return layer;
   }
 
@@ -559,26 +571,28 @@
     .hud-chains .chain-sparks { opacity: 0; }
     .hud-fire {
       position: fixed; inset: 0; z-index: 2147483645; overflow: clip; pointer-events: none;
-      background: radial-gradient(ellipse 85% 28% at 50% 110%, #ff5c00bd, transparent),
-        radial-gradient(ellipse 8% 60% at 0 85%, #ff420199, transparent),
-        radial-gradient(ellipse 8% 60% at 100% 70%, #ff420199, transparent);
-      box-shadow: inset 0 0 18px #b71c05ac, inset 0 0 55px #ff6b214a;
+      box-shadow: inset 0 0 46px #f24e1426;
     }
-    .hud-fire * { pointer-events: none; }
-    .fire-beam { position: absolute; z-index: 1; transform-origin: 0 50%; translate: 0 -50%; overflow: visible; }
-    .fire-impacts, .hud-scorch, .fire-front, .fire-lick { position: absolute; }
-    .fire-impacts { inset: 0; }
-    .fire-front { width: 100%; left: 0; bottom: -2px; height: min(11vh, 105px); transform-origin: bottom; }
-    .hud-scorch {
-      border-radius: 7% 9% 3% 12%;
-      background: radial-gradient(ellipse 65% 97% at 45% 0, transparent 30%, #9f29074d 71%, #250f08b0 98%),
-        radial-gradient(ellipse at 0 70%,#130e10d0, transparent 40%);
-      box-shadow: inset 0 0 6px #ff790b, inset 0 0 15px #7b1503, 0 -4px 17px #ff650099;
+    .hud-fire * { position: absolute; pointer-events: none; }
+    .fire-beam { transform-origin: 0 50%; translate: 0 -50%; }
+    @media (max-width: 500px) { .fire-lick { opacity: .82; } }
+    .hud-fire:not(.is-released)::before {
+      content: ''; position: absolute; left: var(--impact-x); top: var(--impact-y); translate: -50% -50%;
+      width: min(28vw, 188px); aspect-ratio: 1; border-radius: 50%;
+      background: radial-gradient(#fffac6 2%, #ffc132d1 12%, #ff601764 36%, transparent 70%);
     }
-    .hud-scorch::after { content: ''; position: absolute; inset: 0; background: linear-gradient(145deg,#120a11,#8d1c09 74%,#ffb823 87%,#301725);
-      clip-path: polygon(0 0,8% 15%,6% 8%,16% 21%,26% 12%,15% 23%,19% 30%,0 18%,0 93%,12% 84%,18% 91%,24% 78%,31% 88%,39% 81%,52% 95%,62% 83%,67% 90%,74% 71%,86% 81%,96% 54%,87% 59%,100% 19%,96% 78%,87% 100%,0 100%); }
-    .hud-scorch::before { content: ''; position: absolute; inset: 0; background: radial-gradient(ellipse 4px 2px,#641814 75%,#ff7511 85%,transparent) 0 0/45px 28px; }
-    .fire-lick { bottom: calc(100% - 4px); left: -2px; width: calc(100% + 4px); height: clamp(26px,5.4vw,65px); transform-origin: bottom; }
+    /* Keep a lightweight breath if the dragon is using the SVG fallback. */
+    .hud-fire:not(.is-lit) .fire-beam {
+      background: radial-gradient(ellipse 58% 48% at 50% 50%, #fffee2, #ffb106 32%, #ff4706aa 54%, transparent 100%);
+      clip-path: polygon(0 47%,95% 4%,77% 31%,100% 50%,76% 63%,97% 93%,0 53%);
+    }
+    .hud-fire:not(.is-lit) .hud-scorch {
+      border-radius: 9px; box-shadow: inset 0 2px 8px #ff9400, inset 0 6px 20px #8c2804b3;
+    }
+    .hud-fire:not(.is-lit) .fire-lick {
+      background: radial-gradient(ellipse 42% 38% at 34% 37%, #fff5a7, #ff790987 38%, transparent 78%),
+        radial-gradient(ellipse 37% 43% at 70% 34%, #ffb909dd, #ff500370 48%, transparent 81%);
+    }
     @media (prefers-reduced-motion: no-preference) {
       .hud-chains { animation: chainDrift 3.2s ease-in-out infinite alternate; }
       .hud-chains.is-clashing { opacity: .34; animation: chainShock .12s linear 3; }
@@ -586,25 +600,19 @@
       @keyframes chainDrift { from { transform: translateY(var(--chain-rise,-4px)); } to { transform: translateY(var(--chain-fall,5px)); } }
       @keyframes chainShock { 0%,100% { transform: translate(-3px,-2px); } 50% { transform: translate(3px,4px); } }
       @keyframes sparkFlash { from { opacity: 1; } to { opacity: 0; transform: translate(5px,-12px); } }
-      .hud-scorch::before { animation: fallingAsh .94s .5s ease-out 2 both; }
-      @keyframes fallingAsh { from { transform: translateY(-15%); opacity: .85; } to { transform: translateY(100%); opacity: 0; } }
       .hud-fire { animation: fireFade 2.65s ease-out both; }
       .fire-beam { animation: fireJet 1.65s ease-out both; }
+      .hud-fire::before { animation: fireStrike .58s .43s ease-out both; }
+      @keyframes fireStrike { from { opacity: 0; transform: scale(.1); } 17% { opacity: 1; } to { opacity: 0; transform: scale(1.45); } }
       .hud-fire.is-released .fire-beam { opacity: 0; animation: none; }
-      .fire-cinders { animation: fireSpray .48s linear 4; }
-      .fire-impacts { animation: fireHit 2.05s .48s ease-out both; }
-      .fire-front, .fire-lick { animation: fireLick .31s ease-in-out 9 alternate; }
-      .hud-scorch:nth-child(even) .fire-lick { animation-delay: -.25s; }
-      @keyframes fireFade { 0%,100% { opacity: 0; } 21%,70% { opacity: 1; } }
-      @keyframes fireHit { 0%,100% { opacity: 0; } 12%,72% { opacity: 1; } }
+      .hud-scorch { animation: fireHit 1.68s ease-out both; }
+      @keyframes fireFade { 0%,100% { opacity: 0; } 16%,81% { opacity: 1; } }
+      @keyframes fireHit { 0%,100% { opacity: 0; } 7%,70% { opacity: 1; } }
       @keyframes fireJet {
-        0%,12% { transform: scale(.02,.07); opacity: .5; }
-        33% { transform: scale(.95,.85); opacity: 1; }
-        45%,62% { transform: scale(1,1.05); } 53%,75% { transform: scale(.91,.85); }
-        85% { transform: scale(1,.6); opacity: 1; } 100% { transform: scale(1.1,.08); opacity: 0; }
+        0%,12% { transform: scale(.02,.14); opacity: 0; }
+        31%,73% { transform: scale(1); opacity: 1; }
+        100% { transform: scale(1,1.1); opacity: 0; }
       }
-      @keyframes fireSpray { from { transform: translateX(-20%); opacity: 0; } 35% { opacity: 1; } to { transform: translateX(12%); opacity: 0; } }
-      @keyframes fireLick { from { transform: scaleY(.72) skewX(-5deg); } to { transform: scaleY(1.13) skewX(6deg); } }
       .pet-head, .sheep-cloud { transition: transform .16s ease-out; }
       .hud-pill.is-working .sheep-jade { animation: swayJade 1.25s ease-in-out infinite alternate; }
       .hud-pill.is-working .sheep-cloud { animation: driftCloud 1.75s ease-in-out infinite alternate; }

@@ -328,6 +328,135 @@
     }
   }
 
+  // Layer a seamless field during the wind-up, then advect it without generating per-frame noise.
+  const index = (x,y) => (x & 255) + ((y & 255) << 8);
+  const octaves = [[32,.78],[16,.47],[8,.26],[4,.14],[2,.08]];
+  function addNoise(field, [size,gain]) {
+    const n=256/size, grid=Float32Array.from({length:n*n}, () => Math.random()*2-1);
+    for (let y=0; y<256; y++) {
+      const row=(y/size|0)*n, next=(row+n)%grid.length, v=smooth(y%size/size);
+      for (let x=0; x<256; x++) {
+        const i=x/size|0, j=(i+1)%n, u=smooth(x%size/size);
+        const a=lerp(grid[row+i],grid[row+j],u), b=lerp(grid[next+i],grid[next+j],u);
+        field[index(x,y)] += lerp(a,b,v)*gain;
+      }
+    }
+  }
+
+  function palette(stops) {
+    const pixels = new Uint32Array(256), bytes = new Uint8ClampedArray(pixels.buffer);
+    for (let i=0; i<256; i++) {
+      const k=i*(stops.length-1)/256, j=k|0;
+      for (let c=0; c<4; c++) bytes[i*4+c]=lerp(stops[j][c],stops[j+1][c],k-j);
+    }
+    return pixels;
+  }
+  const heat = palette([[108,23,7,0],[172,32,6,85],[235,55,2,185],[255,102,3,212],
+    [255,153,8,229],[255,196,45,237],[255,227,106,247],[255,251,201,252]]);
+  const soot = palette([[12,6,12,194],[34,15,11,127],[94,27,5,64],[142,43,4,12]]);
+
+  function surface(canvas, width, height) {
+    const c=canvas.getContext('2d');
+    canvas.width=Math.ceil(width); canvas.height=Math.ceil(height);
+    const image=c.createImageData(canvas.width,canvas.height);
+    return { c, w:image.width, h:image.height, pixels:new Uint32Array(image.data.buffer),
+      flush: () => c.putImageData(image,0,0) };
+  }
+
+  function jetPainter(beam, field) {
+    const {w,h,pixels,flush}=surface(beam,280,84);
+    return ms => {
+      const cutoff=(ms-1120)/370;
+      for (let x=0; x<w; x++) {
+        const t=x/w, flow=x-ms*.36;
+        const bend=-1.6*t*(1-t)**2 + .054*Math.sin(Math.PI*t)*Math.sin(t*13-ms*.016);
+        const radius=.035+.33*t;
+        const fuel=1.13-.49*t-Math.max(0,t-.83)*6.6-Math.max(0,cutoff-t)*3.5;
+        for (let y=0; y<h; y++) {
+          const v=y/h-.5-bend;
+          const eddy=field[index(x*.55-ms*.17,y*2+ms*.047)];
+          const n=field[index(flow+eddy*22,y*2.5+eddy*16)];
+          const f=fuel-Math.abs(v)/radius+(.27+.64*t)*n;
+          pixels[y*w+x]=heat[clamp(Math.min(f,(1-t)*11)*255|0,0,255)];
+        }
+      }
+      flush();
+    };
+  }
+
+  function burnPainter({rect,origin,delay,rise,pad,radius,flame}, field) {
+    const {width,height}=rect, W=width+pad*2, H=height+rise+pad;
+    const scale=Math.min(.8,Math.sqrt(22000/(W*H)));
+    const {c,w,h,pixels,flush}=surface(flame,W*scale,H*scale);
+    const sx=W/w, sy=H/h, seed=Math.random()*256;
+    const reach=Math.hypot(Math.max(origin,width-origin),height)+26;
+    const spread=Math.min(1140,740+reach*.93);
+    const distance=new Float32Array(w*h), rim=new Float32Array(w*h), ash=new Uint32Array(w*h);
+    // Signed distance to the rounded surface: char stays inside, flames can curl over the edge.
+    for (let j=0; j<h; j++) {
+      const y=(j+.5)*sy-rise, dy=radius-Math.min(y,height-y);
+      for (let i=0; i<w; i++) {
+        const x=(i+.5)*sx-pad, dx=radius-Math.min(x,width-x), k=j*w+i;
+        const grain=field[index(x+seed,y)]+.32*field[index(x*5,y*5+seed)];
+        const inset=radius-Math.min(0,Math.max(dx,dy))-Math.sqrt(Math.max(0,dx)**2+Math.max(0,dy)**2);
+        distance[k]=Math.sqrt((x-origin)**2+Math.max(0,y)**2)+grain*16+Math.max(0,-y)*.68;
+        rim[k]=inset+grain*5;
+        const fissure=Math.abs(grain)<.035 && inset<Math.min(15,height*.16);
+        const exposure=clamp(inset/Math.min(height,width)*3,0,1);
+        ash[k]=fissure ? heat[66] : soot[clamp(86+grain*136+exposure*114|0,0,255)];
+      }
+    }
+    return ms => {
+      const age=ms-delay;
+      if (age<0 || age>1680) return;
+      const front=reach*smooth(clamp(age/spread,0,1));
+      const cooling=clamp((age-810)/810,0,1), lift=age*.11;
+      for (let j=0; j<h; j++) {
+        const y=(j+.5)*sy-rise, v=y*.68+lift;
+        const base=.66+Math.min(0,y)/rise*1.4-Math.max(0,y)*.13;
+        for (let i=0; i<w; i++) {
+          const k=j*w+i, d=front-distance[k], x=i*sx*1.74+seed;
+          if (d < -16) { pixels[k]=0; continue; }
+          const warp=field[index(x*.44,v*.67+seed)];
+          const n=field[index(x+warp*21,v+warp*9)];
+          const tongue=base+n*.67+warp*.45;
+          const edge=.36-Math.abs(rim[k])*.062+n*.44;
+          const seam=.69-Math.abs(d)*.1+n*.27+Math.min(0,rim[k])*.1;
+          const fire=Math.min(Math.max(tongue,edge),.42+d*.04)-cooling*.94;
+          const fade=Math.min(1,Math.min(i,w-1-i,h-1-j)*sx/pad,j/6);
+          const f=Math.max(seam,fire)*fade;
+          const charred=rim[k]>0 && d>0 ? ash[k] : 0;
+          pixels[k]=f>.07 ? heat[Math.min(255,f*255|0)] : charred;
+        }
+      }
+      flush();
+      // Cinders peel off the advancing edge, then drift upward with the plume.
+      for (let i=0; i<Math.min(22,4+width/14); i++) {
+        const t=(age/(520+i*13)+i*.618)%1, x=width*((i*.382+seed)%1);
+        if (Math.abs(x-origin)>front+12) continue;
+        c.globalAlpha=(1-t*t)*(1-cooling);
+        c.fillStyle=i%3 ? '#ff6f09' : '#fff9b1';
+        c.fillRect((pad+x+Math.sin(seed+i+t*6)*t*16)/sx,(1-t)*rise/sy,1+i%2,1+i%3);
+      }
+    };
+  }
+
+  function firePainter(layer, targets) {
+    const field=new Float32Array(256*256), jet=jetPainter(layer.querySelector('.fire-beam'),field);
+    const burns=[];
+    let last=0, step=0;
+    layer.classList.add('is-lit');
+    return (ms,lean) => {
+      // Use the existing flight frames to prepare one octave or surface at a time before ignition.
+      if (step<octaves.length) addNoise(field,octaves[step++]);
+      else if (burns.length<targets.length) burns.push(burnPainter(targets[burns.length],field));
+      if (ms<190 || ms-last<(lean?40:16)) return;
+      last=ms;
+      if (ms<hold && !layer.classList.contains('is-released')) jet(ms);
+      for (const draw of burns) draw(ms);
+    };
+  }
+
   // The 1.65s fire jet is fixed to the button. Leave only after it fades.
   const unfold=280, hold=1650, travel=4800, retract=200, duration=hold+travel+retract;
 
@@ -347,6 +476,18 @@
     canvas.style.cssText="position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
     let path, frame=null, warmup=null, start=0, last=0, rollAt=-1, quality=52, slow=0;
     let stopped=false, width=0, height=0, dirty=null;
+    let paintFire=null;
+    function burn(layer,targets) {
+      paintFire=null;
+      if (!layer) return;
+      try {
+        const draw=firePainter(layer,targets);
+        paintFire=(ms,lean) => {
+          try { draw(ms,lean); }
+          catch (_) { paintFire=null; layer.classList.remove('is-lit'); }
+        };
+      } catch (_) {} // Leave the CSS fallback and flight intact without a working canvas.
+    }
     function resolution(ceiling) {
       const ratio=Math.min(window.devicePixelRatio||1,1.25,Math.sqrt(ceiling/(width*height)));
       canvas.style.width=`${width}px`; canvas.style.height=`${height}px`;
@@ -359,6 +500,7 @@
       if (frame!==null) window.cancelAnimationFrame(frame);
       if (warmup!==null) window.cancelIdleCallback?.(warmup);
       frame=warmup=null;
+      paintFire=null;
       canvas.remove(); canvas.width=canvas.height=1;
       host.classList.remove("is-cruising","is-lean");
       pet.classList.remove("is-roaming","is-mirrored");
@@ -397,6 +539,7 @@
           quality-=10; slow=0;
           if (quality===32) { resolution(560000); host.classList.add("is-lean"); }
         }
+        if (paintFire) paintFire(elapsed,quality===32);
         // A steady fire-breathing pose needs no repaint unless the user rolls it.
         if (!dirty || last-start<unfold || elapsed>hold || rollAt>=0) {
           render(elapsed,rollAngle(now));
@@ -428,7 +571,7 @@
         if (!puffArt && window.requestIdleCallback) warmup=window.requestIdleCallback(warm,{timeout:1200});
       } catch (_) { dock(); }
     }
-    return { launch, dock, destroy, get flying() { return frame!==null; } };
+    return { launch, burn, dock, destroy, get flying() { return frame!==null; } };
   }
   globalThis.__cdpBridgeFlight={ mount };
 })();
