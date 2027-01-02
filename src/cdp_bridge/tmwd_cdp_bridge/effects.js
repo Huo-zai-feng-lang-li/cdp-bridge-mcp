@@ -132,7 +132,7 @@
     };
   }
 
-  // Bake the warm core, underside and five soft edges once, not on each crossing.
+  // A single cold cloud bank and two lightning paths, baked on first use.
   let puffArt = null;
   function puffs() {
     if (puffArt) return puffArt;
@@ -140,29 +140,46 @@
       c.translate(150,100);
       function oval(x,y,w,h,colors) {
         c.save(); c.translate(x,y); c.scale(w,h);
-        c.fillStyle=ramp(c.createRadialGradient(0,-.18,.06,0,0,1),colors);
+        c.fillStyle=ramp(c.createRadialGradient(-.14,-.48,.03,0,0,1),colors);
         c.beginPath(); c.arc(0,0,1,0,tau); c.fill(); c.restore();
       }
-      oval(0,25,145,74,["#8e491666","#87411466","#73361000"]);
-      oval(0,0,108,72,["#fff0c8f5","#ffcb73f5","#ffcb73f5","#eaa64a00"]);
-      for (const [x,y,w,h] of [[-82,5,65,48],[-46,-25,61,59],[17,-33,67,63],[81,-2,66,54],[15,28,87,51]]) {
-        oval(x,y+14,w,h,["#ac581966","#a9511766","#9a461400"]);
-        oval(x,y,w,h,["#fff0c8ec","#ffcb73d9","#eaa64a00"]);
+      // Backlit crowns, a dark continuous heart to hide the seam, and low rolling mist.
+      oval(0,8,150,91,["#9bdcffc9","#6a75efa8","#744dde00"]);
+      const crown=["#f5fcff","#b4dcff","#808aefed","#5046b6c2","#5036ad00"];
+      for (const [x,y,w,h] of [[-92,-6,54,37],[-53,-26,47,50],[3,-35,60,63],[65,-16,51,45],[107,4,42,32]]) {
+        oval(x,y,w,h,crown);
       }
+      oval(0,6,107,61,["#b8c8ff","#6468cd","#403893","#3d2b8f00"]);
+      const mist=["#faf8ff","#ccceff","#8a83edee","#6342bbc9","#4537a000"];
+      for (const [x,y,w,h] of [[85,27,59,32],[42,13,46,43],[-73,19,65,38],[-16,32,61,43],[27,49,68,28]]) {
+        oval(x,y,w,h,mist);
+      }
+      // Silver wind curls echo the scrollwork on the dragon.
+      c.lineCap="round"; c.lineWidth=1.8; c.strokeStyle="#ebfaffc9";
+      c.stroke(new Path2D("M-132 14 Q-94 18 -81 2 C-55 -27 -29 5 -52 9 Q-64 10 -60 1 " +
+        "M-59 46 Q-16 53 3 34 C29 6 59 27 44 38 Q33 44 30 33 M54 -10 Q89 -25 124 -8"));
     });
-    // Stroke all five branches as one path in each of the four light layers.
-    const bolts=new Path2D();
-    for (const [angle,length] of [[-1.5,190],[1.35,166],[-2.5,142],[2.4,126],[.24,110]]) {
-      let dir=angle, x=24*Math.cos(dir), y=24*Math.sin(dir);
-      bolts.moveTo(x,y);
-      for (let i=1;i<=7;i++) {
-        const seed=Math.sin((angle+i)*127.1)*43758.5453;
-        dir+=(seed-Math.floor(seed)-.5)*1.15;
-        x+=Math.cos(dir)*length/7; y+=Math.sin(dir)*length/7;
-        bolts.lineTo(x,y);
-      }
+    const trunk=new Path2D("M-7 -14 L22 -47 15 -54 39 -86 26 -83 60 -129 55 -141 89 -188 " +
+      "M8 26 L23 61 11 69 57 99 43 104 74 130 71 139 96 162");
+    const forks=new Path2D("M39 -86 L76 -93 71 -100 111 -119 124 -143 M111 -119 L145 -120 " +
+      "M26 -83 L-8 -107 -4 -114 -35 -141 M55 -141 L46 -163 51 -173 46 -192 " +
+      "M11 69 L-20 101 -33 98 -55 129 M57 99 L99 101 110 115 142 117 M99 101 L120 89");
+    return puffArt={cloud,trunk,forks};
+  }
+
+  function lightning(c,art,scale,age,lean) {
+    // Each crossing has its own clock; depth sorting must never reorient a bolt.
+    const elapsed=Math.max(0,age*travel), phase=elapsed%440;
+    const pulse=age<0 ? 0 : Math.max(0,1-phase/160)**2;
+    c.globalAlpha=.64+.36*pulse;
+    c.lineCap=c.lineJoin="round";
+    if (!lean) {
+      c.lineWidth=10+5*pulse; c.strokeStyle="#7255ed62"; c.stroke(art.trunk);
     }
-    return puffArt={cloud,bolts};
+    c.lineWidth=Math.max(3,1.9/scale); c.strokeStyle="#6044d9"; c.stroke(art.forks);
+    c.lineWidth=Math.max(1.25,.85/scale); c.strokeStyle="#acf0ff"; c.stroke(art.forks);
+    c.lineWidth=Math.max(5,2.6/scale); c.strokeStyle="#6b50ea"; c.stroke(art.trunk);
+    c.lineWidth=Math.max(2.1,1.25/scale); c.strokeStyle="#fff8d5"; c.stroke(art.trunk);
   }
 
   function cloudCuts(strips) {
@@ -171,25 +188,31 @@
     return cuts;
   }
 
-  function cloudPass(c,path,t,scale,cuts,pass) {
+  function cloudPass(c,path,t,scale,cuts,front,lean) {
     const alpha=clamp(Math.min((t-entry+.06)*20,(exit+trail+.05-t)*20),0,1);
     if (!alpha || !cuts.length) return;
-    const {cloud,bolts}=puffs();
-    for (const [i,cut] of cuts.entries()) {
-      // Keep the shadow underneath when mirrored. Extend farther out of the ribbon.
-      const reverse=Math.cos(cut.angle)<0;
-      const r=Math.max(.98,.84+.24*cut.r)*(pass?.87:1.02);
-      c.save(); c.translate(cut.x,cut.y); c.rotate(cut.angle-(reverse?Math.PI:0));
-      c.globalAlpha=alpha*(pass?(cut.z===0?.5:.17):.98);
-      c.drawImage(cloud,-150*r,-100*r,300*r,200*r);
-      if (!pass) {
-        const flick=Math.sin(t*113+i*2.7);
-        c.globalAlpha=alpha*(.83+.17*flick);
-        c.rotate(i*1.37+flick*.045); c.scale(scale,scale);
-        c.lineJoin="round"; c.lineCap="round";
-        for (const [width,color] of [[11,"#6f34e855"],[6,"#9a63ffd8"],[3.8,"#ffbe33"],[1.4,"#ffefb0"]]) {
-          c.lineWidth=width; c.strokeStyle=color; c.stroke(bolts);
-        }
+    const art=puffs();
+    for (const cut of cuts) {
+      if (cut.z!==0) {
+        // Head and tail trail only a wisp, entirely behind the dragon.
+        if (front || lean) continue;
+        const r=.37*scale+.22*cut.r;
+        c.save(); c.globalAlpha=.26*alpha;
+        c.drawImage(art.cloud,cut.x-150*r,cut.y-51*r,300*r,135*r); c.restore();
+        continue;
+      }
+      const age=t-cut.t, entering=cut.t===entry;
+      const r=.73*scale+.27*cut.r;
+      c.save(); c.translate(cut.x,cut.y);
+      c.scale((entering?-1:1)*path.sign,1);
+      if (front) {
+        c.scale(-1,1); c.globalAlpha=.98;
+        c.drawImage(art.cloud,(-106+6*Math.sin(age*31))*r,-62*r,212*r,138*r);
+      } else {
+        c.globalAlpha=.82;
+        c.drawImage(art.cloud,-150*r,-104*r,300*r,200*r);
+        c.scale(scale,entering?scale:-scale);
+        lightning(c,art,scale,age,lean);
       }
       c.restore();
     }
@@ -294,6 +317,8 @@
       c.save(); c.translate(p.x,p.y); c.rotate(p.angle); c.scale(-r,path.sign*r);
       c.drawImage(art[name],-x,-y,w,h); c.restore();
     }
+    const cuts=t>entry-.06 && t<exit+trail+.05 ? cloudCuts(strips) : null;
+    if (cuts?.length) cloudPass(c,path,t,scale,cuts,0,steps===32);
     sprites(bone,scale,false,draw);
     strips.sort((a,b)=>a[a.length>>1].z-b[b.length>>1].z);
     for(const strip of strips) scales(c,strip,steps);
@@ -303,8 +328,7 @@
       c.scale(p.r,p.r); c.drawImage(art.chain,-11,-25,22,52); c.restore();
     }
     sprites(bone,scale,true,draw);
-    const cuts=t>entry-.06 && t<exit+trail+.05 ? cloudCuts(strips) : null;
-    if (cuts?.length) cloudPass(c,path,t,scale,cuts,0);
+    if (cuts?.length) cloudPass(c,path,t,scale,cuts,1,steps===32);
     const nose=bones[0];
     if(nose.z>=0) {
       // Ease from a level, outward-facing head to the route tangent and back.
@@ -316,8 +340,7 @@
       // The mouth is at (25,75) in the head texture.
       c.drawImage(art.head,-64,-60,146,105); c.restore();
     }
-    if (cuts?.length) cloudPass(c,path,t,scale,cuts,1);
-    else {
+    if (!cuts?.length) {
       let x0=Infinity,x1=-Infinity,y0=Infinity,y1=-Infinity;
       for (const p of bones) {
         const margin=Math.max(scale*p.k*142,p===nose?size*110:0);

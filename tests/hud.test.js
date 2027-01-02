@@ -106,7 +106,7 @@ test('popup previews the idle ox calf and sheep at the same size with native foc
   for (const part of ['dragon-cub', 'cub-head', 'cub-paws', 'cub-tail', 'cub-antler', 'cub-pearl', 'cub-whiskers', 'dragon-whiskers']) assert.ok(!parts.includes(part), part);
   for (const part of ['dragon-coil', 'dragon-fangs']) assert.ok(!parts.includes(part), part);
   assert.ok(classes(sheep).includes('pet-sheep'));
-  for (const text of ['小金牛（默认）', '变身', '三爪', '喷火、锁链和穿屏', '焦化后自行恢复', '瑞羊', '三阳开泰']) {
+  for (const text of ['小金牛（默认）', '变身', '四爪', '喷火、锁链和穿屏', '焦化后自行恢复', '瑞羊', '三阳开泰']) {
     assert.ok(markup.includes(text), text);
   }
   assert.doesNotMatch(markup, /双龙|分身|巡游|翻跟斗/);

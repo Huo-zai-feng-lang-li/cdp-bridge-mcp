@@ -8,19 +8,19 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-Browser%20Bridge-green)](https://modelcontextprotocol.io/)
-[![Version](https://img.shields.io/badge/version-0.1.40-blue)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
+[![Version](https://img.shields.io/badge/version-0.1.41-blue)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 [![GitHub](https://img.shields.io/badge/GitHub-Huo--zai--feng--lang--li%2Fcdp--bridge--mcp-black)](https://github.com/Huo-zai-feng-lang-li/cdp-bridge-mcp)
 
 </div>
 
 <p align="center">连接 MCP 客户端与真实浏览器会话的桥接服务。通过 Chromium 扩展复用已打开的页面、登录态和渲染结果，让 AI 读取页面、操作控件、执行 JavaScript、截图与导航。</p>
 
-<p align="center">中文 | <a href="./doc/README_EN.md">English</a> · 当前版本：0.1.40</p>
+<p align="center">中文 | <a href="./doc/README_EN.md">English</a> · 当前版本：0.1.41</p>
 
 ## 为什么选择 CDP Bridge MCP
 
 - **复用登录态**：直接接管当前 Chrome / Chromium 中已打开、已登录的标签页，复用现有 Cookie、页面状态和前端渲染结果；不需要导出 Cookie、重新扫码或迁移账号。
-- **插件小巧，不捆绑浏览器**：v0.1.40 扩展发布包约 200 KB，加载到现有浏览器即可使用；不需要 Selenium / Playwright，也不用额外下载无头浏览器或开启远程调试端口。
+- **插件小巧，不捆绑浏览器**：v0.1.41 扩展发布包约 200 KB（实测 202.0 KB），加载到现有浏览器即可使用；不需要 Selenium / Playwright，也不用额外下载无头浏览器或开启远程调试端口。
 - **为模型省 Token**：`browser_scan` 输出精简后的 HTML 或纯文本；`browser_observe` 返回结构化控件（角色、名称、状态、边界与短引用）。常规读取、点击和填写依赖 DOM 语义，不依赖识图。
 - **一个桥接多个客户端并发使用**：多个 MCP 客户端可共用本地主桥，请求按 ID 隔离、可按标签页指定目标。本机实测（Chrome、两个测试页、24 路并发 × 3 轮）：72/72 结果正确，单轮中位延迟 78–119 ms；3,200 节点页面控件识别热态约 11–17 ms。
 - **本地闭环，默认安全**：桥接只在本机回环地址通信；非阻塞对话框默认取消，不会自动替用户确认。只连接你信任的 MCP 客户端即可。
@@ -83,7 +83,7 @@ codex mcp add cdp-bridge uvx cdp-bridge@latest
 - 跨标签并行时，分别传各自的 `tab_id`、`page_revision` 和 `ref`，并发发起独立的 `browser_act` 请求。同一标签的动作会排队，`browser_batch` 内的命令仍按顺序执行。并发生效以客户端真正并发发出请求为前提：MCP 客户端逐条串行派发工具调用时，跨标签并发会退化为串行，总耗时约为各操作之和（桥接链路本身已实测可真并行）。多个 Agent 需真并行时，各会话使用独立客户端连接。
 - 点浏览器工具栏的扩展图标，在弹窗“操作宠物”里选择“小金牛（默认）”或“瑞羊”。选择保存在本地并立即应用到已打开标签页，无需刷新或重载扩展。
 - 小金牛抱着福牌，寓意牛气冲天、福气满满。AI 工作时，它会轻轻呼吸、眨眼、摆尾，旁边的气泡显示操作状态。按住宠物可以拖动，方向键微调位置，右键点宠物或挂牌可上下换边。
-- 点击小金牛，或用 Tab 选中后按 Enter，它才会变身为赤瞳露齿的三爪长龙，喷火、震动锁链、穿过金云紫电，飞完变回小金牛。焦化效果会自行消退。变身不会暂停或恢复 AI。日常操作、悬停、报错和回执不触发全屏动画。暂停、隐藏页面、关闭提醒或开启“减少动态效果”会停止特效。减少动态时小金牛保持静止，气泡和挂牌仍可用。
+- 点击小金牛，或用 Tab 选中后按 Enter，它才会变身为赤瞳露齿的四爪金龙，喷火、震动锁链、穿过蓝紫云海与分叉雷电，飞完变回小金牛。焦化效果会自行消退。变身不会暂停或恢复 AI。日常操作、悬停、报错和回执不触发全屏动画。暂停、隐藏页面、关闭提醒或开启“减少动态效果”会停止特效。减少动态时小金牛保持静止，气泡和挂牌仍可用。
 - 原生操作的目标高亮会等到回执再淡出；失败、未确认或暂停时清除，回执丢失时约 20 秒后清除。
 - 人要接手时，点宠物下方的“暂停 AI”挂牌，或在扩展面板暂停当前标签页。暂停后宠物会闭眼打盹并冒出小 Zzz，挂牌变成琥珀色的“恢复 AI”。暂停阻止后续操作（包括对该标签的写入、关闭、导航和强制聚焦），不撤销已发出的输入；只读的 `browser_observe` 仍可用。由人点“恢复 AI”后，重新观察再继续。
 - 动作完成不等于业务完成。对保存、支付等操作，用 `browser_wait` 等待明确的页面结果。出现 `requires_observe: true` 或操作结果不明时，重新读取页面，不要自动重试提交。

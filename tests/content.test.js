@@ -482,7 +482,7 @@ test('the default and migrated dragon is a small ox calf with accessible transfo
   }
 });
 
-test('the transformed dragon retains the full three-clawed artwork and coiled silhouette', () => {
+test('the transformed dragon retains the full four-clawed artwork and coiled silhouette', () => {
   const p = page();
   const face = p.context.__cdpBridgePets.createLongDragon();
   assert.equal(face.viewBox, '0 0 336 168');
@@ -509,7 +509,7 @@ test('the transformed dragon retains the full three-clawed artwork and coiled si
   assert.equal(byClass(face, 'dragon-talons').length, 4);
   for (const side of ['front', 'hind', 'far-front', 'far-hind']) {
     const foot = face.findByClass('dragon-' + side).findByClass('dragon-claw');
-    assert.equal(foot.findByClass('dragon-talons').d.match(/[MZ]/g).join(''), 'MZMZMZ', side);
+    assert.equal(foot.findByClass('dragon-talons').d.match(/[MZ]/g).join(''), 'MZMZMZMZ', side);
     assert.ok(foot.findByClass('dragon-toes').d.length > 100);
   }
   for (const part of ['spines', 'scales', 'plates', 'belly']) assert.equal(byClass(face, 'dragon-' + part).length, 4);
@@ -1965,14 +1965,14 @@ test('reduced motion or a sheep never samples DOM; the sheep leaps and never cal
   }
 });
 
-test('three curved blades per limb, metal highlights, locks and a bounded full-screen rig behind the tag', () => {
+test('four curved blades per limb, metal highlights, locks and a bounded full-screen rig behind the tag', () => {
   const { p, tap } = fireFixture();
   tap();
   const face = p.part('dot'), rig = p.part('chains');
   assert.equal(byClass(face, 'dragon-shackle').length, 4);
   assert.equal(byClass(face, 'dragon-lock').length, 3);
   for (const name of ['dragon-pupil','dragon-iris','dragon-fangs','dragon-rust','dragon-link-glints','dragon-steel']) assert.ok(face.findByClass(name));
-  for (const claw of byClass(face, 'dragon-talons')) assert.equal(claw.d.match(/Q[^Z]+Z/g).length, 3);
+  for (const claw of byClass(face, 'dragon-talons')) assert.equal(claw.d.match(/Q[^Z]+Z/g).length, 4);
   assert.equal(byClass(rig, 'dragon-links').length, 2);
   assert.ok(byClass(rig, 'dragon-links').every(el => el.d.match(/M/g).length > 100));
   const css = p.hud().shadowRoot.children[0].textContent;

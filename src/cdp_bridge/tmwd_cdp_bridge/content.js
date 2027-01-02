@@ -879,7 +879,7 @@
     petBtn.setAttribute('title', (sheep ? '' : '点击化龙 · ') + '按住拖动 · 方向键微移 · 右键换边');
     petBtn.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown ArrowLeft ArrowRight');
     petBtn.setAttribute('aria-description', guide + (sheep ? '点击或按 Enter 唤三阳开泰，再点踏云腾跃；不会暂停或恢复 AI。' :
-      '点击或按 Enter 变身赤瞳露齿的三爪长龙，触发喷火、锁链和穿屏特效，飞完变回小金牛。不会暂停或恢复 AI。'));
+      '点击或按 Enter 变身赤瞳露齿的四爪金龙，触发喷火、锁链和穿屏特效，飞完变回小金牛。不会暂停或恢复 AI。'));
     faceEl = pets.createFace(petId);
     petBtn.replaceChildren(faceEl);
   }
